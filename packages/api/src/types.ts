@@ -251,9 +251,10 @@ export interface InventoryItem {
 }
 export interface StockLocation { id: string; name: string; type: "warehouse" | "vehicle" | "site" | "quarantine" | "person"; custodianId?: string; isActive: boolean }
 
-export type MovementType = "receipt" | "issue" | "return" | "transfer" | "adjustment" | "write_off";
+/** revaluation: a price update. Moves nothing; once checked, the item's weighted-average cost becomes unitCost. */
+export type MovementType = "receipt" | "issue" | "return" | "transfer" | "adjustment" | "write_off" | "revaluation";
 export const MOVEMENT_LABEL: Record<MovementType, string> = {
-  receipt: "Receipt", issue: "Issue to project", return: "Return from site", transfer: "Transfer", adjustment: "Adjustment", write_off: "Write-off",
+  receipt: "Receipt", issue: "Issue to project", return: "Return from site", transfer: "Transfer", adjustment: "Adjustment", write_off: "Write-off", revaluation: "Price update",
 };
 /** Append-only ledger row. qty is a magnitude; sign comes from movementType. */
 export interface StockMovement extends ReviewFields, VoidFields {
@@ -261,6 +262,9 @@ export interface StockMovement extends ReviewFields, VoidFields {
   locationFromId?: string; locationToId?: string; unitCost: number; totalCost: number;
   projectId?: string; sourceRef?: { model: string; id: string; label: string }; reason?: string;
   serials?: string[]; attachmentIds?: string[]; createdBy: string; createdAt: string; approvalId?: string;
+  /** Issue / return only: the stock still counts as installed, but its cost is not the project's (client-supplied,
+   *  paid for elsewhere, recording past usage). No actual posts for it. */
+  offBudget?: boolean; offBudgetNote?: string;
 }
 export interface StockBalance { itemId: string; locationId: string; qtyOnHand: number; wacUnitCost: number; value: number; lastMovementAt?: string; belowReorder: boolean }
 

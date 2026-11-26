@@ -58,10 +58,11 @@ def _collect(user: Optional[User]) -> list[dict]:
     # PO, which arrives already checked — so a PENDING receipt could not exist and the queue never
     # looked for one. receive_stock (taking stock in without a PO) creates exactly that, and without
     # this line those movements are invisible to every checker, not just to the person who made them.
-    for m in StockMovement.objects.filter(review_status="pending", movement_type__in=["receipt", "issue", "return", "transfer"]).select_related("item"):
+    for m in StockMovement.objects.filter(review_status="pending", movement_type__in=["receipt", "issue", "return", "transfer", "revaluation"]).select_related("item"):
         if (m.source_ref or {}).get("model") == "SiteVisit":
             continue
-        push("stock_movement", m, m.project_id, f"{MOVEMENT_LABEL[m.movement_type]} · {m.item.name} × {b.dec(m.qty).normalize():f}", (m.source_ref or {}).get("label", ""), m.total_cost)
+        sub = " · ".join(x for x in [(m.source_ref or {}).get("label", ""), "not charged to the project" if m.off_budget else ""] if x)
+        push("stock_movement", m, m.project_id, movement_title(m, " · "), sub, m.total_cost)
     for c in CostItem.objects.filter(review_status="pending"):
         push("cost_item", c, c.project_id, c.label, f"Budget line · {COST_CATEGORY_LABEL[c.category]}", c.planned_amount)
     for e in Expense.objects.filter(review_status="pending"):
@@ -84,6 +85,12 @@ def _collect(user: Optional[User]) -> list[dict]:
     for v in VatPayment.objects.filter(review_status="pending"):
         push("vat_payment", v, v.project_id, f"VAT payment · {b.fmt(v.amount)}", f"{billing_methods.get(v.method, v.method)} · {v.paid_on}{' · ' + v.note if v.note else ''}", v.amount)
     return sorted(items, key=lambda x: x["submittedAt"])
+
+
+def movement_title(m: StockMovement, sep: str) -> str:
+    if m.movement_type == "revaluation":
+        return f"{MOVEMENT_LABEL['revaluation']}{sep}{m.item.name} → {b.fmt(m.unit_cost)}"
+    return f"{MOVEMENT_LABEL[m.movement_type]}{sep}{m.item.name} × {b.dec(m.qty).normalize():f}"
 
 
 def pending_checks(project_id: str) -> int:
@@ -131,7 +138,7 @@ def check(actor: User, kind: str, id: str, decision: str, comment: Optional[str]
         if ok:
             money_svc.post_goods_receipt(item, actor)
     elif kind == "stock_movement":
-        label = f"{MOVEMENT_LABEL[item.movement_type]} {item.item.name} × {b.dec(item.qty).normalize():f}"
+        label = movement_title(item, " ")
         item.save()
         if ok:
             stock_svc.post_movement_effects(item, actor)

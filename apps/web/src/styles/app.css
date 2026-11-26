@@ -799,9 +799,11 @@ button.frow { text-align: left; font: inherit; cursor: pointer; }
 .voided__note { display: block; font-size: var(--ns-size-caption); color: var(--ns-chart-bad, #DC2626); text-decoration: none !important; }
 .remove-ic { display: inline-grid; place-items: center; width: 26px; height: 26px; border-radius: var(--ns-radius-full); border: 0; background: transparent; color: var(--ns-color-text-tertiary); cursor: pointer; vertical-align: middle; }
 .remove-ic:hover, .remove-ic:focus-visible { background: rgba(220,38,38,.10); color: var(--ns-chart-bad, #DC2626); outline: none; }
+.edit-ic { display: inline-grid; place-items: center; width: 26px; height: 26px; border-radius: var(--ns-radius-full); border: 0; background: transparent; color: var(--ns-color-text-tertiary); cursor: pointer; vertical-align: middle; }
+.edit-ic:hover, .edit-ic:focus-visible { background: var(--ns-color-surface-selected, rgba(0,0,0,.06)); color: var(--ns-color-text-primary); outline: none; }
 .remove-btn { color: var(--ns-chart-bad, #DC2626); border-color: rgba(220,38,38,.35); background: var(--ns-color-surface); display: inline-flex; align-items: center; gap: 6px; }
 .remove-btn:hover:not(:disabled) { background: rgba(220,38,38,.08); border-color: var(--ns-chart-bad, #DC2626); }
-.modal--confirm { z-index: 1100; }
+.modal--confirm { z-index: 1100; white-space: normal; text-align: left; }
 .modal__panel--sm { width: min(100%, 460px); }
 .ftile__void { position: absolute; top: 6px; right: 6px; opacity: 0; transition: opacity .12s ease; }
 .ftile:hover .ftile__void, .ftile:focus-within .ftile__void { opacity: 1; }
@@ -811,3 +813,9 @@ button.frow { text-align: left; font: inherit; cursor: pointer; }
 
 .stagebar__caption--action { display: flex !important; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 .stagebar__action .ns-btn { white-space: nowrap; }
+
+/* Ledger corrections (2026-11-26): off-budget checkbox, row actions, retired items */
+.check-line { display: flex; align-items: center; gap: 8px; font-size: var(--ns-size-caption, 13px); color: var(--ns-color-text-secondary); cursor: pointer; }
+.check-line input { width: 16px; height: 16px; accent-color: var(--ns-color-accent, #2a78d6); }
+.nowrap { white-space: nowrap; }
+.row--retired td { color: var(--ns-color-text-tertiary); }

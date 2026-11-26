@@ -829,6 +829,93 @@ class VisitPhotoTest(TestCase):
         from tracker.services import narratives
         self.assertIn("Equipment issued to site to date", narratives.facts(Project.objects.get(pk="p2"), date.today() - td(days=6), date.today()))
 
+    def test_ledger_corrections_off_budget_price_update_and_expense_edit(self):
+        """Akanimo, 2026-11-26: 60 panels put ₦9M on Asokoro's budget; stock came in with no prices; an expense needed
+        correcting. Off the budget keeps the stock installed but drops the actual; a checked price update sets the WAC;
+        an edited expense goes back to Finance. Mirrors packages/api/test/ledger.test.mjs."""
+        u = self.u
+        att = [self.photo(u["u_sk"], "p2", caption="delivery")]
+        rc = stock.receive_stock(u["u_sk"], {"reason": "x", "attachmentIds": att, "lines": [{"name": "Ledger test panel 620W", "qty": 60, "unitCost": 150_000, "category": "panel"}]})
+        review.check(u["u_fin"], "stock_movement", rc[0].id, "checked")
+        panel = rc[0].item
+        act = lambda m: Actual.objects.filter(source_ref__model="StockMovement", source_ref__id=m.id).first()
+        net = lambda: next((x["net"] for x in stock.installed_on("p2")["items"] if x["itemId"] == panel.id), 0)
+        base = money.money("p2")["actual"]
+
+        # off the budget at issue time
+        self.err("invalid", stock.issue_stock, u["u_sk"], {"itemId": panel.id, "qty": 2, "projectId": "p2", "offBudget": True})
+        free = stock.issue_stock(u["u_sk"], {"itemId": panel.id, "qty": 2, "projectId": "p2", "offBudget": True, "offBudgetNote": "Past usage from the store sheet"})
+        self.assertTrue(any(i["id"] == free.id and "not charged to the project" in i["subtitle"] for i in review.review_queue(u["u_pm1"])))
+        review.check(u["u_pm1"], "stock_movement", free.id, "checked")
+        self.assertIsNone(act(free)); self.assertEqual(money.money("p2")["actual"], base)
+        self.assertEqual(net(), 2, "still installed")
+        self.assertEqual(serializers.movement(StockMovement.objects.get(pk=free.id))["offBudgetNote"], "Past usage from the store sheet")
+
+        # an ordinary issue, taken off and put back
+        paid = stock.issue_stock(u["u_sk"], {"itemId": panel.id, "qty": 10, "projectId": "p2"})
+        review.check(u["u_pm1"], "stock_movement", paid.id, "checked")
+        self.assertEqual(dec(act(paid).amount), 1_500_000)
+        self.err("forbidden", stock.set_off_budget, u["u_ft1"], paid.id, True, "x")
+        self.err("invalid", stock.set_off_budget, u["u_fin"], paid.id, True, " ")
+        self.err("conflict", stock.set_off_budget, u["u_fin"], paid.id, False)
+        stock.set_off_budget(u["u_fin"], paid.id, True, "Client supplied the panels")
+        self.assertIsNone(act(paid)); self.assertEqual(money.money("p2")["actual"], base); self.assertEqual(net(), 12)
+        self.assertTrue(ChronologyEvent.objects.filter(project_id="p2", summary__startswith="Kept off the budget", detail="Client supplied the panels").exists())
+        stock.set_off_budget(u["u_pm1"], paid.id, False)
+        self.assertEqual(dec(act(paid).amount), 1_500_000); self.assertEqual(money.money("p2")["actual"], base + 1_500_000)
+        paid.refresh_from_db(); self.assertFalse(paid.off_budget); self.assertIsNone(paid.off_budget_note)
+        back = stock.return_stock(u["u_sk"], {"itemId": panel.id, "qty": 1, "projectId": "p2", "reason": "spare", "offBudget": True, "offBudgetNote": "Issued off the budget"})
+        review.check(u["u_pm1"], "stock_movement", back.id, "checked")
+        self.assertIsNone(act(back)); self.assertEqual(money.money("p2")["actual"], base + 1_500_000)
+        self.err("invalid", stock.set_off_budget, u["u_fin"], rc[0].id, True, "x")
+
+        # a price update is checked, then it is the WAC
+        on_hand = sum(Decimal(str(x["qtyOnHand"])) for x in stock.balances() if x["itemId"] == panel.id)
+        self.err("forbidden", stock.revalue_item, u["u_aud"], panel.id, {"unitCost": 1})
+        self.err("invalid", stock.revalue_item, u["u_sk"], panel.id, {"unitCost": -5})
+        self.err("invalid", stock.revalue_item, u["u_sk"], panel.id, {})
+        self.err("invalid", stock.revalue_item, u["u_sk"], panel.id, {"unitCost": 150_000})
+        pu = stock.revalue_item(u["u_sk"], panel.id, {"unitCost": 120_000, "reason": "Supplier invoice INV-88"})
+        self.assertEqual((pu.movement_type, dec(pu.qty), dec(pu.unit_cost)), ("revaluation", on_hand, 120_000))
+        self.assertEqual(stock.wac_of(panel.id), 150_000, "nothing changes until it is checked")
+        self.err("conflict", stock.revalue_item, u["u_sk"], panel.id, {"unitCost": 130_000})
+        self.assertTrue(any(i["id"] == pu.id and i["title"].startswith("Price update") and "120,000" in i["title"] for i in review.review_queue(u["u_fin"])))
+        review.check(u["u_fin"], "stock_movement", pu.id, "checked")
+        self.assertEqual(stock.wac_of(panel.id), 120_000)
+        self.assertEqual(sum(Decimal(str(x["qtyOnHand"])) for x in stock.balances() if x["itemId"] == panel.id), on_hand, "quantities do not move")
+        self.assertEqual(dec(act(paid).amount), 1_500_000, "stock already issued keeps its cost")
+        self.assertEqual(dec(stock.issue_stock(u["u_sk"], {"itemId": panel.id, "qty": 1, "projectId": "p2"}).unit_cost), 120_000)
+        voiding.void_record(u["u_dir"], "stock_movement", pu.id, "Wrong invoice")
+        self.assertEqual(stock.wac_of(panel.id), 150_000, "removing it restores the old price")
+
+        # edit an expense
+        e = money.log_expense(u["u_ft1"], "p2", {"amount": 9_000_000, "description": "Solar panels", "category": "equipment", "attachmentIds": [self.photo(u["u_ft1"], "p2")]})
+        review.check(u["u_fin"], "expense", e.id, "checked")
+        m0 = money.money("p2")["actual"]
+        self.err("forbidden", money.edit_expense, u["u_aud"], e.id, {"amount": 1})
+        other_tech = User.objects.filter(pk="u_ft2").first()
+        if other_tech:
+            self.err("forbidden", money.edit_expense, other_tech, e.id, {"amount": 1})
+        self.err("invalid", money.edit_expense, u["u_ft1"], e.id, {"amount": 9_000_000, "description": "Solar panels"})
+        self.err("invalid", money.edit_expense, u["u_ft1"], e.id, {"amount": 0})
+        e = money.edit_expense(u["u_fin"], e.id, {"amount": 90_000, "description": "Panel clamps"})
+        self.assertEqual((dec(e.amount), e.description, e.review_status, e.review_version), (90_000, "Panel clamps", "pending", 2))
+        self.assertFalse(Actual.objects.filter(source_ref__id=e.id).exists()); self.assertEqual(money.money("p2")["actual"], m0 - 9_000_000)
+        self.assertTrue(ChronologyEvent.objects.filter(project_id="p2", summary__contains="amount ₦9,000,000 → ₦90,000", summary__endswith="back to Finance check").exists())
+        review.check(u["u_fin"], "expense", e.id, "checked")
+        self.assertEqual(dec(Actual.objects.get(source_ref__id=e.id).amount), 90_000)
+        line = money.add_cost_item(u["u_fin"], "p2", {"category": "logistics", "label": "Transport", "plannedAmount": 100_000}); review.check(u["u_fin"], "cost_item", line.id, "checked")
+        e = money.edit_expense(u["u_ft1"], e.id, {"costItemId": line.id}); self.assertEqual((e.cost_item_id, e.category), (line.id, "logistics"))
+        e = money.edit_expense(u["u_ft1"], e.id, {"costItemId": "", "category": "civil"}); self.assertEqual((e.cost_item_id, e.category), (None, "civil"))
+
+        # retire a duplicate
+        self.err("conflict", stock.update_item, u["u_sk"], panel.id, {"isActive": False})
+        dup = stock.find_or_create_item("HV 16kw batteries (ledger test)")
+        stock.update_item(u["u_sk"], dup.id, {"isActive": False}); dup.refresh_from_db(); self.assertFalse(dup.is_active)
+        van = stock.add_location(u["u_sk"], {"name": "Ledger test van", "type": "vehicle"})
+        self.assertFalse(any(l["itemId"] == dup.id for l in stock.start_count(u["u_sk"], van.id).lines))
+        self.assertTrue(stock.find_or_create_item("hv 16KW batteries (ledger test)").is_active, "stock arriving under the name brings it back")
+
     def test_adding_to_a_checked_visit_reopens_the_review(self):
         u = self.u
         v = field.log_visit(u["u_ft1"], "p1", {"visitType": "inspection", "startedAt": "2026-09-10T09:00:00Z", "endedAt": "2026-09-10T10:00:00Z",

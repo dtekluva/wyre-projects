@@ -38,7 +38,7 @@ COST_CATEGORY_LABEL = {
 }
 MOVEMENT_LABEL = {
     "receipt": "Receipt", "issue": "Issue to project", "return": "Return from site", "transfer": "Transfer",
-    "adjustment": "Adjustment", "write_off": "Write-off",
+    "adjustment": "Adjustment", "write_off": "Write-off", "revaluation": "Price update",
 }
 ASSET_TYPES = ["panel", "inverter", "battery", "meter", "ct", "ats", "cable", "mounting", "tool", "ppe", "other"]
 # bought for the team rather than for a project — tracked by holder, not by project

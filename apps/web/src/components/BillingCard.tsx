@@ -67,7 +67,7 @@ function RaiseForm({ p, onDone }: { p: Project; onDone: () => void }) {
       <label className="ns-field" style={{ gridColumn: "1 / -1" }}><span className="ns-field__label">For</span><input className="ns-input" value={desc} onChange={(e) => setDesc(e.target.value)} placeholder="e.g. Installation complete — 40% of contract" /></label>
       <label className="ns-field"><span className="ns-field__label">Net amount (₦)</span><input className="ns-input" type="number" min="0" value={net} onChange={(e) => setNet(e.target.value)} /></label>
       <label className="ns-field"><span className="ns-field__label">VAT (₦) <span className="muted">· {p.vatRate}% unless you say otherwise</span></span><input className="ns-input" type="number" min="0" value={vatOverride} onChange={(e) => setVatOverride(e.target.value)} placeholder={String(vatOn(n, p.vatRate, p.vatTreatment))} /></label>
-      <label className="ns-field"><span className="ns-field__label">Invoice file</span><FilePick picks={files} onChange={setFiles} label="Attach invoice PDF" /></label>
+      <label className="ns-field"><span className="ns-field__label">Invoice file</span><FilePick picks={files} onChange={setFiles} multiple label="Attach invoice files" /></label>
     </div>
     <div className="sm">Net <b className="ns-mono">{naira(n)}</b> + VAT <b className="ns-mono">{naira(vat)}</b> = gross <b className="ns-mono">{naira(n + vat)}</b></div>
     <div className="row"><button className="ns-btn ns-btn--primary ns-btn--sm" disabled={!no.trim() || n <= 0} onClick={() => { if (safe(() => {
@@ -99,7 +99,7 @@ function InvoiceDetail({ inv, canBill }: { inv: ClientInvoice; canBill: boolean 
         {inv.receipts.length ? <ul className="lines">{inv.receipts.map((r) => <li key={r.id}><span className="grow">{fmtDate(r.date)}{r.note ? ` · ${r.note}` : ""}</span><b className="ns-mono">{naira(r.amount)}</b>{r.attachmentIds.length > 0 && <Thumbs ids={r.attachmentIds} />}</li>)}</ul> : <div className="sm muted">Nothing received yet.</div>}
         {canBill && checked && left > 0 && <div className="stack" style={{ gap: 6 }}>
           <div className="row row--wrap"><input className="ns-input" style={{ width: 150 }} type="number" min="0" value={rAmt} onChange={(e) => setRAmt(e.target.value)} placeholder="Amount ₦" /><input className="ns-input" style={{ width: 150 }} type="date" value={rDate} onChange={(e) => setRDate(e.target.value)} /><input className="ns-input grow" value={rNote} onChange={(e) => setRNote(e.target.value)} placeholder="Note, e.g. net paid, VAT withheld" /></div>
-          <div className="row row--wrap"><FilePick picks={rFiles} onChange={setRFiles} label="Remittance advice" />
+          <div className="row row--wrap"><FilePick picks={rFiles} onChange={setRFiles} multiple label="Remittance advice" />
             <button className="ns-btn ns-btn--secondary ns-btn--sm" disabled={!(Number(rAmt) > 0)} onClick={() => { if (safe(() => { const ids = rFiles.map((f) => api.addAttachment(user.id, inv.projectId, { fileName: f.fileName, sizeBytes: f.size, blob: f.file, kind: f.file.type.startsWith("image/") ? "image" : "document", caption: `Receipt · ${inv.invoiceNumber}` }).id);
               api.recordReceipt(user.id, inv.id, { date: rDate, amount: Number(rAmt), note: rNote, attachmentIds: ids }); }, "Receipt recorded")) { setRNote(""); setRFiles([]); } }}>Record receipt</button></div>
         </div>}

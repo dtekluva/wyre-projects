@@ -319,3 +319,70 @@ def log_expense(actor: User, project_id: Optional[str], input: dict) -> Expense:
     e.save()
     b.log(p.id, actor, "expense", f"Expense logged — {desc} · {b.fmt(amount)} (pending Finance check)", e.payee, {"model": "Expense", "id": e.id})
     return e
+
+
+@transaction.atomic
+def edit_expense(actor: User, expense_id: Optional[str], input: dict) -> Expense:
+    """Correct an expense. Whatever its state, the edited version goes back to Finance — a checked expense loses its
+    actual until it is checked again. The person who logged it, Finance, a Tech Lead or a Director may edit; the
+    timeline says what changed. Mirrors MockApi.editExpense."""
+    e = b.get_or_404(Expense, expense_id, "Expense")
+    b.require(actor, "expense.create", e.project_id)
+    if e.created_by_id != actor.id and e.submitted_by_id != actor.id and not rbac.can(actor, "cost.check", e.project_id) and not rbac.can(actor, "record.void", e.project_id):
+        raise ApiError("Only the person who logged it, Finance, a Tech Lead or a Director can edit an expense", "forbidden")
+    if e.voided_at:
+        raise ApiError("That expense was removed", "conflict")
+    if e.project.stage >= 8:
+        raise ApiError("This project is closed", "invalid")
+
+    def line_of(ci, cat):
+        return ci.label if ci else COST_CATEGORY_LABEL.get(cat, cat)
+
+    changes: list[str] = []
+    amount = b.dec(e.amount)
+    if input.get("amount") is not None:
+        a = b.dec(input.get("amount"))
+        if not a > 0:
+            raise ApiError("Amount must be positive", "invalid")
+        a = b.round2(a)
+        if a != amount:
+            changes.append(f"amount {b.fmt(amount)} → {b.fmt(a)}"); amount = a
+    spent_on = e.spent_on
+    if input.get("date"):
+        d = b.to_date(input.get("date"), "date")
+        if d != spent_on:
+            changes.append(f"date {spent_on.isoformat()} → {d.isoformat()}"); spent_on = d
+    ci, category = e.cost_item, e.category
+    if input.get("costItemId"):
+        ci = b.get_or_404(CostItem, input["costItemId"], "Budget line")
+        if ci.project_id != e.project_id or ci.review_status != "checked" or ci.voided_at:
+            raise ApiError("Pick a checked budget line on this project", "invalid")
+        category = ci.category
+    elif "costItemId" in input and not input.get("costItemId"):
+        ci = None; category = b.clean(input.get("category")) or e.category
+    elif input.get("category") is not None and not ci:
+        category = b.clean(input.get("category"))
+    if category not in COST_CATEGORIES:
+        raise ApiError(f"Category must be one of: {', '.join(COST_CATEGORIES)}", "invalid")
+    if (ci.id if ci else None) != e.cost_item_id or category != e.category:
+        changes.append(f"budget line {line_of(e.cost_item, e.category)} → {line_of(ci, category)}")
+    payee = e.payee
+    if input.get("payee") is not None:
+        v = b.clean(input.get("payee")) or None
+        if v != e.payee:
+            payee = v; changes.append(f"paid to {v or '—'}")
+    desc = e.description
+    if input.get("description") is not None:
+        v = b.clean(input.get("description"))[:200]
+        if not v:
+            raise ApiError("Say what the money was spent on", "invalid")
+        if v != e.description:
+            desc = v; changes.append(f"what for: {v}")
+    if not changes:
+        raise ApiError("Nothing changed", "invalid")
+    was_checked = e.review_status == "checked"; at = b.now()
+    Actual.objects.filter(source_ref__model="Expense", source_ref__id=e.id).delete()
+    e.amount = amount; e.spent_on = spent_on; e.cost_item = ci; e.category = category; e.payee = payee; e.description = desc
+    b.stamp(e, actor, at); b.new_review(e, actor, at, version=e.review_version + 1); e.save()
+    b.log(e.project_id, actor, "expense", f"Expense edited — {desc}: {'; '.join(changes)}{' · back to Finance check' if was_checked else ''}", None, {"model": "Expense", "id": e.id})
+    return e

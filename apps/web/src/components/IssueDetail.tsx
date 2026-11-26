@@ -109,9 +109,9 @@ export function IssueDetail({ issue, onClose }: { issue: Issue; onClose: () => v
             </div> : <div className="stack" style={{ gap: 6 }}>
               <input className="ns-input" placeholder="Root cause" value={root} onChange={(e) => setRoot(e.target.value)} />
               <input className="ns-input" placeholder="Resolution (required)" value={res} onChange={(e) => setRes(e.target.value)} />
-              <div className="row row--wrap"><input className="ns-input" type="number" placeholder="Extra cost ₦" value={cost} onChange={(e) => setCost(e.target.value)} style={{ width: 160 }} /><FilePick picks={after} onChange={setAfter} required label="After photo (required)" /></div>
+              <div className="row row--wrap"><input className="ns-input" type="number" placeholder="Extra cost ₦" value={cost} onChange={(e) => setCost(e.target.value)} style={{ width: 160 }} /><FilePick picks={after} onChange={setAfter} multiple required label="After photos (required)" /></div>
               <div className="row">
-                <button className="ns-btn ns-btn--primary ns-btn--sm" disabled={!after.length || !res.trim()} onClick={() => { if (safe(() => { const f = after[0]; const a = api.addAttachment(user.id, i.projectId, { fileName: f.fileName, sizeBytes: f.size, blob: f.file, caption: `After — ${i.title}` }); api.resolveIssue(user.id, i.id, { rootCause: root, resolution: res, afterAttachmentIds: [a.id], costToResolve: Number(cost) || 0 }); }, "Resolution submitted — pending check")) setResolving(false); }}>Submit resolution</button>
+                <button className="ns-btn ns-btn--primary ns-btn--sm" disabled={!after.length || !res.trim()} onClick={() => { if (safe(() => { const ids = after.map((f) => api.addAttachment(user.id, i.projectId, { fileName: f.fileName, sizeBytes: f.size, blob: f.file, caption: `After — ${i.title}` }).id); api.resolveIssue(user.id, i.id, { rootCause: root, resolution: res, afterAttachmentIds: ids, costToResolve: Number(cost) || 0 }); }, "Resolution submitted — pending check")) setResolving(false); }}>Submit resolution</button>
                 <button className="ns-btn ns-btn--ghost ns-btn--sm" onClick={() => setResolving(false)}>Cancel</button>
               </div>
             </div>}

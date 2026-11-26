@@ -6,6 +6,7 @@ import { VoidControl, VoidedNote } from "../components/VoidControl";
 import { ToolsCard } from "../components/ToolsCard";
 import { StockRequestsCard } from "../components/StockRequests";
 import { DateRangePicker, useDateRange } from "../components/DateRange";
+import { ItemDialog } from "../components/LedgerActions";
 import { useApi } from "../lib/useApi";
 import { useWaitFor } from "../lib/useWaitFor";
 import { useAuth } from "../lib/auth";
@@ -19,6 +20,9 @@ export function Inventory() {
   const mainLoc = api.mainLocationId();
   const bal = api.balances().filter((b) => b.locationId === mainLoc); const sv = api.stockValue();
   const [focus, setFocus] = useState<string>(""); const [type, setType] = useState<"" | MovementType>("");
+  const [editing, setEditing] = useState<string>(""); const [showRetired, setShowRetired] = useState(false);
+  const active = api.items.filter((i) => i.isActive !== false); const retired = api.items.length - active.length;
+  const canEditItem = api.can(user.id, "inventory.write") || api.can(user.id, "cost.check");
   const dr = useDateRange("all");
   const mv = api.listMovements({ itemId: focus || undefined, type: type || undefined }).filter((m) => inRange(m.createdAt, dr.range)).slice(0, dr.preset === "all" ? 60 : 500);
   const pending = api.listMovements({ status: "pending" }).filter((m) => !m.voidedAt).length; const below = bal.filter((b) => b.belowReorder).length;
@@ -48,16 +52,18 @@ export function Inventory() {
       <StockRequestsCard />
       <ReceiveFromNote />
       <ToolsCard />
-      <div className="card table--wrap"><div className="card__head"><div className="card__title">Stock on hand</div><span className="sm muted">click a row to filter the ledger</span></div>
+      <div className="card table--wrap"><div className="card__head"><div className="card__title">Stock on hand</div><span className="sm muted">click a row to filter the ledger{canEditItem ? " · ✎ to rename, re-price or retire" : ""}</span>
+          {retired > 0 && <button className="ns-btn ns-btn--ghost ns-btn--sm right" onClick={() => setShowRetired(!showRetired)}>{showRetired ? "Hide" : "Show"} {retired} retired</button>}</div>
         <table className="table"><thead><tr><th>SKU</th><th>Item</th><th>Category</th><th className="num">On hand</th><th className="num">Unit cost</th><th className="num">Value</th><th className="num">Reorder at</th><th></th></tr></thead>
-          <tbody>{api.items.map((it) => { 
+          <tbody>{(showRetired ? api.items : active).map((it) => { 
             // An item exists the moment stock is submitted, but its movement is still PENDING, so it has
             // no balance row yet. The old `!` assertion crashed the entire page on that first submit —
             // TypeScript believed it, the browser did not.
             const b = bal.find((x) => x.itemId === it.id)
               ?? { itemId: it.id, locationId: mainLoc ?? "", qtyOnHand: 0, wacUnitCost: 0, value: 0, belowReorder: false };
-           const av = api.available(it.id); return <tr key={it.id} onClick={() => setFocus(focus === it.id ? "" : it.id)} style={{ cursor: "pointer", background: focus === it.id ? "var(--ns-color-surface-selected)" : undefined }}>
-            <td className="ns-mono sm">{it.sku}</td><td>{it.name}{it.isSerialised && <span className="sm muted"> · serialised</span>}</td>
+           const av = api.available(it.id); return <tr key={it.id} className={it.isActive === false ? "row--retired" : ""} onClick={() => setFocus(focus === it.id ? "" : it.id)} style={{ cursor: "pointer", background: focus === it.id ? "var(--ns-color-surface-selected)" : undefined }}>
+            <td className="ns-mono sm">{it.sku}</td><td>{it.name}{it.isSerialised && <span className="sm muted"> · serialised</span>}{it.isActive === false && <> <Badge variant="neutral">retired</Badge></>}
+              {canEditItem && <button type="button" className="edit-ic" title="Rename, re-price or retire" aria-label={`Edit ${it.name}`} onClick={(e) => { e.stopPropagation(); setEditing(it.id); }}>✎</button>}</td>
             {/* The kind is editable in place: a drill that was guessed as "other" becomes a tool here and moves into
                 Tools & PPE. Item description, not a ledger quantity — no review. Click must not toggle the row filter. */}
             <td className="sm" onClick={(e) => e.stopPropagation()}>{canWrite
@@ -65,6 +71,7 @@ export function Inventory() {
               : CATEGORY_LABEL[it.category] ?? it.category}</td>
             <td className="num ns-mono">{b.qtyOnHand} {it.unit}{av !== b.qtyOnHand && <div className="sm muted">{av} free</div>}</td><td className="num ns-mono">{naira(b.wacUnitCost)}</td><td className="num ns-mono">{naira(b.value)}</td><td className="num ns-mono muted">{it.reorderLevel}</td>
             <td>{b.qtyOnHand === 0 && av === 0 ? <Badge variant="neutral">awaiting check</Badge> : b.belowReorder ? <Badge variant="danger">reorder {it.reorderQty}</Badge> : b.qtyOnHand <= it.reorderLevel * 1.5 ? <Badge variant="warning">low</Badge> : null}</td></tr>; })}</tbody></table></div>
+      {editing && api.items.some((i) => i.id === editing) && <ItemDialog it={api.item(editing)} onClose={() => setEditing("")} />}
 
       <div className="workspace" style={{ gridTemplateColumns: "1fr 1fr", marginTop: 20 }}>
         <div className="card"><div className="card__head"><div className="card__title">Locations</div><span className="sm muted">{locs.length}</span></div>
@@ -75,7 +82,7 @@ export function Inventory() {
         <div className="card"><div className="card__head"><div className="card__title">Transfer stock</div><span className="sm muted">Finance checks · value unchanged</span></div>
           <div className="card__body">{canWrite ? <form className="stack" onSubmit={(e) => { e.preventDefault(); if (safe(() => { api.transferStock(user.id, { itemId: tItem, qty: ti?.isSerialised ? tSel.length : Number(tQty), fromId: tFrom, toId: tTo, serials: tSel }); }, "Transfer submitted — pending check")) setTSel([]); }}>
             <div className="row"><select className="ns-input" value={tFrom} onChange={(e) => { setTFrom(e.target.value); setTSel([]); }}>{locs.map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}</select><span>→</span><select className="ns-input" value={tTo} onChange={(e) => setTTo(e.target.value)}>{locs.map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}</select></div>
-            <select className="ns-input" value={tItem} onChange={(e) => { setTItem(e.target.value); setTSel([]); }}>{api.items.map((i) => <option key={i.id} value={i.id}>{i.name} · {api.available(i.id, tFrom)} free at source</option>)}</select>
+            <select className="ns-input" value={tItem} onChange={(e) => { setTItem(e.target.value); setTSel([]); }}>{api.items.filter((i) => i.isActive !== false || i.id === tItem).map((i) => <option key={i.id} value={i.id}>{i.name} · {api.available(i.id, tFrom)} free at source</option>)}</select>
             {ti?.isSerialised ? <select className="ns-input select-multi" multiple value={tSel} onChange={(e) => setTSel(Array.from(e.target.selectedOptions).map((o) => o.value))}>{api.inStockSerials(ti.id, tFrom).map((s) => <option key={s} value={s}>{s}</option>)}</select>
               : <input className="ns-input" type="number" min={1} value={tQty} onChange={(e) => setTQty(e.target.value)} />}
             <div><button className="ns-btn ns-btn--primary" type="submit">Transfer</button></div></form> : <Note tone="warn">Only the Store Keeper can transfer stock.</Note>}</div></div>
@@ -103,8 +110,11 @@ export function Inventory() {
           <DateRangePicker state={dr} presets={["today", "week", "30d", "all", "custom"]} compact />
           <select className="ns-input" style={{ width: "auto" }} value={type} onChange={(e) => setType(e.target.value as "" | MovementType)}><option value="">All types</option>{(Object.keys(MOVEMENT_LABEL) as MovementType[]).map((t) => <option key={t} value={t}>{MOVEMENT_LABEL[t]}</option>)}</select></div>
           {mv.length ? <table className="table ledger"><thead><tr><th>When</th><th>Type</th><th>Item</th><th className="num">Qty</th><th className="num">Unit</th><th className="num">Total</th><th>Project</th><th>Ref</th><th>Status</th></tr></thead>
-            <tbody>{mv.map((m) => <tr key={m.id} className={m.voidedAt ? "voided" : ""}><td className="sm">{relative(m.createdAt)}</td><td><Badge variant={m.movementType === "receipt" ? "success" : m.movementType === "issue" ? "info" : m.movementType === "write_off" ? "danger" : "warning"}>{MOVEMENT_LABEL[m.movementType]}</Badge></td>
-              <td>{api.itemName(m.itemId)}</td><td className={`num ns-mono ${["issue", "write_off"].includes(m.movementType) ? "warn-cell" : ""}`}>{["issue", "write_off"].includes(m.movementType) ? "−" : "+"}{m.qty}</td><td className="num ns-mono">{naira(m.unitCost)}</td><td className="num ns-mono">{naira(m.totalCost)}</td>
+            <tbody>{mv.map((m) => <tr key={m.id} className={m.voidedAt ? "voided" : ""}><td className="sm">{relative(m.createdAt)}</td><td><Badge variant={m.movementType === "receipt" ? "success" : m.movementType === "issue" ? "info" : m.movementType === "write_off" ? "danger" : m.movementType === "revaluation" ? "neutral" : "warning"}>{MOVEMENT_LABEL[m.movementType]}</Badge></td>
+              <td>{api.itemName(m.itemId)}{m.offBudget && <div className="sm muted">not charged to the project</div>}</td>
+              {m.movementType === "revaluation"
+                ? <><td className="num ns-mono muted" title={`${m.qty} on hand when asked`}>—</td><td className="num ns-mono">{naira(m.unitCost)}</td><td className="num ns-mono" title="Change in stock value">{m.totalCost > 0 ? "+" : ""}{naira(m.totalCost)}</td></>
+                : <><td className={`num ns-mono ${["issue", "write_off"].includes(m.movementType) ? "warn-cell" : ""}`}>{["issue", "write_off"].includes(m.movementType) ? "−" : "+"}{m.qty}</td><td className="num ns-mono">{naira(m.unitCost)}</td><td className="num ns-mono">{naira(m.totalCost)}</td></>}
               <td className="sm ns-mono">{api.projectCode(m.projectId)}</td><td className="sm muted">{m.sourceRef?.label}{m.reason ? ` · ${m.reason}` : ""}</td>
                 <td><span className="row" style={{ gap: 6 }}><ReviewBadge status={m.reviewStatus} />
                   {/* The ledger is where a store keeper already is. Making them find the Review queue to
@@ -112,15 +122,15 @@ export function Inventory() {
                   {m.reviewStatus === "pending" && !m.voidedAt && api.can(user.id, "inventory.check", m.projectId) &&
                     <button className="ns-btn ns-btn--primary ns-btn--sm"
                             onClick={() => safe(() => api.check("stock_movement", m.id, user.id, "checked"), "Checked — stock updated")}>✓ Check</button>}
-                  {!m.voidedAt && <VoidControl kind="stock_movement" id={m.id} projectId={m.projectId} size="xs" what={`${MOVEMENT_LABEL[m.movementType]} · ${api.itemName(m.itemId)} × ${m.qty}`} />}
+                  {!m.voidedAt && <VoidControl kind="stock_movement" id={m.id} projectId={m.projectId} size="xs" what={m.movementType === "revaluation" ? `${MOVEMENT_LABEL.revaluation} · ${api.itemName(m.itemId)} → ${naira(m.unitCost)}` : `${MOVEMENT_LABEL[m.movementType]} · ${api.itemName(m.itemId)} × ${m.qty}`} />}
                 </span><VoidedNote r={m} /></td></tr>)}</tbody></table> : <div className="card__body"><Empty title="No movements" /></div>}</div>
         <div className="card"><div className="card__head"><div className="card__title">Write off stock</div><span className="sm muted">Finance approval{wVal >= dirThr ? " + Director" : ""}</span></div>
-          <div className="card__body">{canWrite ? <form className="stack" onSubmit={(e) => { e.preventDefault(); if (safe(() => { const f = wFile[0]; const ev = api.addEvidence(user.id, { fileName: f.fileName, sizeBytes: f.size, blob: f.file, caption: `Write-off evidence — ${wi?.name}` }); api.writeOff(user.id, { itemId: wItem, qty: wi?.isSerialised ? wSel.length : Number(wQty), serials: wSel, reason: wWhy, attachmentIds: [ev.id] }); }, "Write-off submitted for Finance approval")) { setWSel([]); setWWhy(""); setWFile([]); } }}>
-            <label className="ns-field"><span className="ns-field__label">Item</span><select className="ns-input" value={wItem} onChange={(e) => { setWItem(e.target.value); setWSel([]); }}>{api.items.map((i) => <option key={i.id} value={i.id}>{i.name} — {api.available(i.id)} free</option>)}</select></label>
+          <div className="card__body">{canWrite ? <form className="stack" onSubmit={(e) => { e.preventDefault(); if (safe(() => { const ids = wFile.map((f) => api.addEvidence(user.id, { fileName: f.fileName, sizeBytes: f.size, blob: f.file, caption: `Write-off evidence — ${wi?.name}` }).id); api.writeOff(user.id, { itemId: wItem, qty: wi?.isSerialised ? wSel.length : Number(wQty), serials: wSel, reason: wWhy, attachmentIds: ids }); }, "Write-off submitted for Finance approval")) { setWSel([]); setWWhy(""); setWFile([]); } }}>
+            <label className="ns-field"><span className="ns-field__label">Item</span><select className="ns-input" value={wItem} onChange={(e) => { setWItem(e.target.value); setWSel([]); }}>{api.items.filter((i) => i.isActive !== false || i.id === wItem).map((i) => <option key={i.id} value={i.id}>{i.name} — {api.available(i.id)} free</option>)}</select></label>
             {wi?.isSerialised ? <label className="ns-field"><span className="ns-field__label">Serials — select {wSel.length}</span><select className="ns-input select-multi" multiple value={wSel} onChange={(e) => setWSel(Array.from(e.target.selectedOptions).map((o) => o.value))}>{api.inStockSerials(wi.id).map((s) => <option key={s} value={s}>{s}</option>)}</select></label>
               : <label className="ns-field"><span className="ns-field__label">Quantity</span><input className="ns-input" type="number" min={1} value={wQty} onChange={(e) => setWQty(e.target.value)} /></label>}
             <label className="ns-field"><span className="ns-field__label">Reason (required)</span><input className="ns-input" value={wWhy} onChange={(e) => setWWhy(e.target.value)} placeholder="Damaged in transit…" /></label>
-            <label className="ns-field"><span className="ns-field__label">Photo (required)</span><FilePick picks={wFile} onChange={setWFile} required label="Choose photo" /></label>
+            <label className="ns-field"><span className="ns-field__label">Photo (required)</span><FilePick picks={wFile} onChange={setWFile} multiple required label="Choose photos" /></label>
             <div className="row"><button className="ns-btn ns-btn--danger" type="submit">Write off {naira(wVal)}</button></div>
           </form> : <Note tone="warn">Only the Store Keeper can raise a write-off.</Note>}</div></div>
       </div>

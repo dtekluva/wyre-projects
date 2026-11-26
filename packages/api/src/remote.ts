@@ -153,6 +153,9 @@ export class RemoteApi extends MockApi {
     wrap("declineRequest", (a) => ({ name: "declineRequest", body: { requestId: a[1], reason: a[2] } }));
     wrap("cancelRequest", (a) => ({ name: "cancelRequest", body: { requestId: a[1] } }));
     wrap("logExpense", (a, r) => ({ name: "logExpense", body: { projectId: a[1], input: withId(a[2], r) } }));
+    wrap("editExpense", (a) => ({ name: "editExpense", body: { expenseId: a[1], input: a[2] } }));
+    wrap("setOffBudget", (a) => ({ name: "setOffBudget", body: { movementId: a[1], off: a[2], note: a[3] ?? null } }));
+    wrap("revalueItem", (a, r) => ({ name: "revalueItem", body: { itemId: a[1], input: withId(a[2], r) } }));
     wrap("requestNarratives", (a, r) => ({ name: "requestNarratives", body: { input: { ...(a[1] as Record<string, unknown>), items: ((r as { projectId: string; id: string }[]) ?? []).map((n) => ({ projectId: n.projectId, id: n.id })) } } }));
     wrap("matchBill", (a) => ({ name: "matchBill", body: { billId: a[1], poId: a[2] } }));
     wrap("unmatchBill", (a) => ({ name: "unmatchBill", body: { billId: a[1] } }));

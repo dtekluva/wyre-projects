@@ -10,6 +10,7 @@ import { MoneyStrip } from "../components/MoneyStrip";
 import { CategoryChart } from "../components/CategoryChart";
 import { VoidControl, VoidedNote } from "../components/VoidControl";
 import { BillingCard } from "../components/BillingCard";
+import { ActualActions, ExpenseEdit, OffBudgetList } from "../components/LedgerActions";
 import { Badge, Empty, Note, ReviewBadge } from "../components/ui";
 
 const CATS: CostCategory[] = ["equipment", "civil", "labour", "logistics", "permits", "contingency", "om"];
@@ -29,8 +30,8 @@ function PoRow({ po, p }: { po: PurchaseOrder; p: Project }) {
   const [bv, bl] = PO_BADGE[po.status];
   const submit = () => {
     const ok = safe(() => {
-      const f = file[0]; const att = api.addAttachment(user.id, p.id, { fileName: f.fileName, sizeBytes: f.size, blob: f.file, kind: f.file.type.startsWith("image/") ? "image" : "document", caption: `Delivery note — ${po.poNumber}`, linkedTo: { model: "PurchaseOrder", id: po.id, label: po.poNumber } });
-      api.receiveGoods(user.id, po.id, { attachmentIds: [att.id], notes, lines: po.items.map((i) => ({ purchaseItemId: i.id, qty: qty[i.id] ?? 0, serials: (ser[i.id] ?? "").split(/[\s,;]+/).filter(Boolean) })) });
+      const ids = file.map((f) => api.addAttachment(user.id, p.id, { fileName: f.fileName, sizeBytes: f.size, blob: f.file, kind: f.file.type.startsWith("image/") ? "image" : "document", caption: `Delivery note — ${po.poNumber}`, linkedTo: { model: "PurchaseOrder", id: po.id, label: po.poNumber } }).id);
+      api.receiveGoods(user.id, po.id, { attachmentIds: ids, notes, lines: po.items.map((i) => ({ purchaseItemId: i.id, qty: qty[i.id] ?? 0, serials: (ser[i.id] ?? "").split(/[\s,;]+/).filter(Boolean) })) });
     }, "Goods receipt submitted — pending check");
     if (ok) { setOpen(false); setSer({}); setFile([]); setNotes(""); }
   };
@@ -55,7 +56,7 @@ function PoRow({ po, p }: { po: PurchaseOrder; p: Project }) {
           {it?.isSerialised && (qty[i.id] ?? 0) > 0 && <label className="ns-field" style={{ marginTop: 6 }}><span className="ns-field__hint">Serial numbers — {qty[i.id]} required, comma or newline separated (plain ASCII)</span>
             <textarea className="ns-textarea" value={ser[i.id] ?? ""} onChange={(e) => setSer({ ...ser, [i.id]: e.target.value })} placeholder={`e.g. ${it.sku}-0001, ${it.sku}-0002`} /></label>}
         </div>; })}
-        <div className="form"><label className="ns-field"><span className="ns-field__label">Delivery note / receipt photo (required)</span><FilePick picks={file} onChange={setFile} required label="Choose delivery note" /></label>
+        <div className="form"><label className="ns-field"><span className="ns-field__label">Delivery note / receipt photo (required)</span><FilePick picks={file} onChange={setFile} multiple required label="Choose delivery note" /></label>
           <label className="ns-field"><span className="ns-field__label">Notes</span><input className="ns-input" value={notes} onChange={(e) => setNotes(e.target.value)} /></label>
           <button className="ns-btn ns-btn--primary" onClick={submit} disabled={!file.length}>Submit GRN for check</button></div>
       </div>}
@@ -130,10 +131,13 @@ export function ProjectMoney() {
 
       <ExpensesCard p={p} />
 
+      {/* Each row can be corrected through the record that posted it (Akanimo, 2026-11-26): edit an expense (back to
+          Finance), keep stock off the budget (it stays installed), or remove the record. Never the actual on its own. */}
       <div id="actuals" className="card table--wrap"><div className="card__head"><div className="card__title">Actuals ledger</div><span className="sm muted">only checked / approved events · {naira(m.actual, true)}</span></div>
-        {acts.length ? <table className="table ledger"><thead><tr><th>Date</th><th>Source</th><th>Reference</th><th>Category</th><th className="num">Amount</th><th>Evidence</th></tr></thead>
+        {acts.length ? <table className="table ledger"><thead><tr><th>Date</th><th>Source</th><th>Reference</th><th>Category</th><th className="num">Amount</th><th>Evidence</th><th></th></tr></thead>
           <tbody>{acts.map((a) => <tr key={a.id}><td className="sm">{fmtDate(a.date)}</td><td><Badge variant="neutral">{a.source.replace("_", " ")}</Badge></td><td>{a.sourceRef.label}{a.vendorId && <div className="sm muted">{api.vendorName(a.vendorId)}</div>}</td><td className="sm">{COST_CATEGORY_LABEL[a.category]}</td>
-            <td className={`num ns-mono ${a.amount < 0 ? "warn-cell" : ""}`}>{naira(a.amount)}</td><td><Thumbs ids={a.attachmentIds} /></td></tr>)}</tbody></table> : <div className="card__body"><Empty title="No actuals yet" hint="Actuals appear when goods receipts, stock issues or change orders are checked / approved." /></div>}</div>
+            <td className={`num ns-mono ${a.amount < 0 ? "warn-cell" : ""}`}>{naira(a.amount)}</td><td><Thumbs ids={a.attachmentIds} /></td><td className="nowrap"><ActualActions a={a} projectId={p.id} /></td></tr>)}</tbody></table> : <div className="card__body"><Empty title="No actuals yet" hint="Actuals appear when goods receipts, stock issues or change orders are checked / approved." /></div>}
+        <OffBudgetList projectId={p.id} /></div>
 
       <BillingCard p={p} />
 
@@ -219,7 +223,7 @@ function ExpensesCard({ p }: { p: Project }) {
         <td className="sm">{lineLabel(e)}</td><td className="num ns-mono">{naira(e.amount)}</td><td><Thumbs ids={e.attachmentIds} /></td><td className="sm">{api.userName(e.submittedBy)}</td>
         <td><span className="row" style={{ gap: 6 }}><ReviewBadge status={e.reviewStatus} />
           {e.reviewStatus === "pending" && !e.voidedAt && canCheck && <button className="ns-btn ns-btn--primary ns-btn--sm" onClick={() => safe(() => api.check("expense", e.id, user.id, "checked"), "Checked — posted to actuals")}>✓ Check</button>}
-          {!e.voidedAt && <VoidControl kind="expense" id={e.id} projectId={p.id} size="xs" what={`expense ${e.description} · ${naira(e.amount)}`} />}</span>
+          <ExpenseEdit e={e} />{!e.voidedAt && <VoidControl kind="expense" id={e.id} projectId={p.id} size="xs" what={`expense ${e.description} · ${naira(e.amount)}`} />}</span>
           {e.reviewStatus === "rejected" && e.checkComment && <div className="sm note--danger">“{e.checkComment}”</div>}<VoidedNote r={e} /></td>
       </tr>)}</tbody></table></div>
       : <div className="card__body"><Empty title="No expenses logged" hint="Receipts for fuel, transport and small purchases go here, against a budget line." /></div>}

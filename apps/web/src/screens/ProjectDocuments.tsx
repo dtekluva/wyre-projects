@@ -115,14 +115,17 @@ export function ProjectDocuments() {
     <div className="card">
       <div className="card__head"><div className="card__title">Add a document</div><span className="sm muted">Enters the review queue as <b>pending check</b></span></div>
       <div className="card__body">
-        {canDoc ? <form className="form" onSubmit={(e) => { e.preventDefault(); if (safe(() => { const f = docFile[0]; api.addDocument(user.id, p.id, { docType: dt, title: title.trim() || DOC_TYPE_LABEL[dt], fileName: f?.fileName, sizeBytes: f?.size, blob: f?.file }); }, "Submitted for check")) { setTitle(""); setDocFile([]); } }}>
+        {canDoc ? <form className="form" onSubmit={(e) => { e.preventDefault(); if (safe(() => { // several files → one document each, of the chosen type; with more than one, each is titled by its file name
+          const t = title.trim(); const many = docFile.length > 1; const stem = (n: string) => n.replace(/\.[^.]+$/, "");
+          docFile.forEach((f) => api.addDocument(user.id, p.id, { docType: dt, title: many ? (t ? `${t} — ${stem(f.fileName)}` : stem(f.fileName)) : t || DOC_TYPE_LABEL[dt], fileName: f.fileName, sizeBytes: f.size, blob: f.file })); },
+          docFile.length > 1 ? `${docFile.length} documents submitted for check` : "Submitted for check")) { setTitle(""); setDocFile([]); } }}>
           <label className="ns-field"><span className="ns-field__label">Type</span>
             <select className="ns-input" value={dt} onChange={(e) => setDt(e.target.value as DocType)}>
               {STAGES.filter((s) => s.evidence.length).map((s) => <optgroup key={s.stage} label={`${s.stage} · ${s.name}`}>{s.evidence.map((t) => <option key={t} value={t}>{DOC_TYPE_LABEL[t]}</option>)}</optgroup>)}
               <optgroup label="Other"><option value="contract">Contract</option><option value="other">Other</option></optgroup></select></label>
           <label className="ns-field"><span className="ns-field__label">Title</span><input className="ns-input" value={title} onChange={(e) => setTitle(e.target.value)} placeholder={DOC_TYPE_LABEL[dt]} /></label>
-          <label className="ns-field"><span className="ns-field__label">File <span className="muted">· PDF, image or video, max 1 GB</span></span><FilePick picks={docFile} onChange={setDocFile} required label="Choose document" hint="PDF or image, up to 25 MB" /></label>
-          <button className="ns-btn ns-btn--primary" type="submit" disabled={!docFile.length}>Submit document</button>
+          <label className="ns-field"><span className="ns-field__label">File <span className="muted">· PDF, image or video, max 1 GB</span></span><FilePick picks={docFile} onChange={setDocFile} multiple required label="Choose documents" hint="PDF, image or video, up to 1 GB each · several files become one document each" /></label>
+          <button className="ns-btn ns-btn--primary" type="submit" disabled={!docFile.length}>{docFile.length > 1 ? `Submit ${docFile.length} documents` : "Submit document"}</button>
         </form> : <Note tone="warn">Your role cannot add documents to this project.</Note>}
       </div>
     </div>

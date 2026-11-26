@@ -518,6 +518,9 @@ class StockMovement(Reviewable, Voidable):
     created_by = models.ForeignKey(User, on_delete=models.PROTECT, related_name="+")
     created_at = models.DateTimeField(db_index=True)
     approval = models.ForeignKey(Approval, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
+    # Issue / return only: still installed, but the cost is not the project's — no actual posts (0017).
+    off_budget = models.BooleanField(default=False)
+    off_budget_note = models.TextField(blank=True, null=True)
 
 
 class Actual(models.Model):

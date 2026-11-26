@@ -334,8 +334,8 @@ export class MockApi {
       push("goods_receipt", g, g.projectId, `${g.grnNumber} · ${this.vendorName(po?.vendorId)}`, `${g.lines.length} line${g.lines.length > 1 ? "s" : ""} against ${po?.poNumber}`, this.grnValue(g)); });
     // "receipt" included: a receipt against a PO arrives already checked, but stock taken in without
     // one is pending and has to be reviewable. Mirrors the backend queryset in review._collect.
-    this.movements.filter((m) => ["receipt", "issue", "return", "transfer"].includes(m.movementType) && m.sourceRef?.model !== "SiteVisit").forEach((m) =>
-      push("stock_movement", m, m.projectId, `${MOVEMENT_LABEL[m.movementType]} · ${this.itemName(m.itemId)} × ${m.qty}`, m.sourceRef?.label ?? "", m.totalCost));
+    this.movements.filter((m) => ["receipt", "issue", "return", "transfer", "revaluation"].includes(m.movementType) && m.sourceRef?.model !== "SiteVisit").forEach((m) =>
+      push("stock_movement", m, m.projectId, this.movementTitle(m, " · "), [m.sourceRef?.label, m.offBudget ? "not charged to the project" : ""].filter(Boolean).join(" · "), m.totalCost));
     this.costItems.forEach((c) => push("cost_item", c, c.projectId, c.label, `Budget line · ${COST_CATEGORY_LABEL[c.category]}`, c.plannedAmount));
     this.expenses.forEach((e) => push("expense", e, e.projectId, `Expense · ${e.description}`, `${COST_CATEGORY_LABEL[e.category]} · ${e.date}${e.payee ? ` · ${e.payee}` : ""} · ${e.attachmentIds.length} receipt${e.attachmentIds.length === 1 ? "" : "s"}`, e.amount));
     this.visits.forEach((v) => push("site_visit", v, v.projectId, `${VISIT_TYPE_LABEL[v.visitType]} visit · ${v.startedAt.slice(0, 10)}`, `${v.technicianIds.map((t) => this.userName(t)).join(", ")} · ${v.parts.length} part line${v.parts.length === 1 ? "" : "s"} · ${v.attachmentIds.length} photo${v.attachmentIds.length === 1 ? "" : "s"}`, v.costTotal));
@@ -379,7 +379,7 @@ export class MockApi {
       case "attachment": { const a = item as Attachment; label = a.caption ?? a.fileName; break; }
       case "cost_item": { const c = item as CostItem; c.updatedAt = at; c.updatedBy = actorId; label = `budget line ${c.label}`; break; }
       case "goods_receipt": { const g = item as GoodsReceipt; label = g.grnNumber; if (ok) this.postGoodsReceipt(g, actorId); break; }
-      case "stock_movement": { const m = item as StockMovement; label = `${MOVEMENT_LABEL[m.movementType]} ${this.itemName(m.itemId)} × ${m.qty}`; if (ok) this.postMovementEffects(m, actorId); break; }
+      case "stock_movement": { const m = item as StockMovement; label = this.movementTitle(m, " "); if (ok) this.postMovementEffects(m, actorId); break; }
       case "site_visit": { const v = item as SiteVisit; v.updatedAt = at; v.updatedBy = actorId; label = `${VISIT_TYPE_LABEL[v.visitType]} visit ${v.startedAt.slice(0, 10)}`;
         for (const part of v.parts) { const m = this.movements.find((x) => x.id === part.movementId); if (!m || m.reviewStatus !== "pending") continue;
           m.reviewStatus = decision; m.checkedBy = actorId; m.checkedAt = at; if (ok) this.postMovementEffects(m, actorId); }
@@ -674,6 +674,10 @@ export class MockApi {
     this.emit(); return c;
   }
   private fmt(n: number) { return "₦" + Math.round(n).toLocaleString("en-NG"); }
+  private offBudgetNote(note?: string) { const v = (note ?? "").trim(); if (!v) throw new ApiError("Say why this stock is not a cost to the project", "invalid"); return v.slice(0, 300); }
+  private movementTitle(m: StockMovement, sep: string) {
+    return m.movementType === "revaluation" ? `${MOVEMENT_LABEL.revaluation}${sep}${this.itemName(m.itemId)} → ${this.fmt(m.unitCost)}` : `${MOVEMENT_LABEL[m.movementType]}${sep}${this.itemName(m.itemId)} × ${m.qty}`;
+  }
 
   listPOs(projectId?: string) { return this.purchaseOrders.filter((p) => !projectId || p.projectId === projectId).sort((a, b) => b.raisedAt.localeCompare(a.raisedAt)); }
   poRemaining(item: PurchaseItem, poId: string) {
@@ -1164,6 +1168,7 @@ export class MockApi {
         case "issue": case "write_off": { w.qty -= m.qty; add(m.locationFromId, -m.qty); break; }
         case "adjustment": { if (m.locationToId) { w.qty += m.qty; add(m.locationToId, m.qty); } else { w.qty -= m.qty; add(m.locationFromId, -m.qty); } break; }
         case "transfer": { add(m.locationFromId, -m.qty); add(m.locationToId, m.qty); break; }
+        case "revaluation": { w.wac = m.unitCost; break; }
       }
       wac.set(m.itemId, w); last.set(m.itemId, m.createdAt);
     }
@@ -1201,31 +1206,71 @@ export class MockApi {
     const bad = ser.find((s) => !ok.has(s)); if (bad) throw new ApiError(`Serial ${bad} is not in stock at ${this.locationName(locationId)} (or already reserved)`, "invalid");
     return ser;
   }
-  issueStock(actorId: string, input: { itemId: string; qty: number; projectId: string; serials?: string[]; label?: string; locationId?: string }): StockMovement {
+  issueStock(actorId: string, input: { itemId: string; qty: number; projectId: string; serials?: string[]; label?: string; locationId?: string; offBudget?: boolean; offBudgetNote?: string }): StockMovement {
     if (!this.can(actorId, "inventory.write") && !this.can(actorId, "inventory.request", input.projectId)) throw new ApiError("Only a Store Keeper (or a PM / Field Tech on the project) can issue stock", "forbidden");
     const loc = input.locationId ?? this.mainLocationId() ?? ""; const it = this.item(input.itemId);
     if (!(input.qty > 0)) throw new ApiError("Quantity must be positive", "invalid");
     const avail = this.available(it.id, loc); if (input.qty > avail) throw new ApiError(`Only ${avail} ${it.unit} of ${it.name} available at ${this.locationName(loc)} — no negative stock`, "invalid");
     const serials = this.validateSerials(it.id, input.qty, input.serials, loc);
+    const offNote = input.offBudget ? this.offBudgetNote(input.offBudgetNote) : undefined;
     const wac = this.wacOf(it.id); const at = this.now();
     const m: StockMovement = { id: this.id("mv"), itemId: it.id, movementType: "issue", qty: input.qty, locationFromId: loc, unitCost: wac, totalCost: round(input.qty * wac), projectId: input.projectId,
       sourceRef: { model: "PickList", id: this.id("pl"), label: input.label?.trim() || "Pick list" }, serials, createdBy: actorId, createdAt: at,
-      reviewStatus: "pending", submittedBy: actorId, submittedAt: at, reviewVersion: 1 };
+      reviewStatus: "pending", submittedBy: actorId, submittedAt: at, reviewVersion: 1, ...(input.offBudget ? { offBudget: true, offBudgetNote: offNote } : {}) };
     this.movements.push(m);
-    this.log(input.projectId, actorId, "stock_movement", `Issue requested — ${it.name} × ${input.qty} @ ${this.fmt(wac)} (pending check)`, undefined, { model: "StockMovement", id: m.id });
+    this.log(input.projectId, actorId, "stock_movement", `Issue requested — ${it.name} × ${input.qty} @ ${this.fmt(wac)}${input.offBudget ? " · not charged to the project" : ""} (pending check)`, undefined, { model: "StockMovement", id: m.id });
     this.emit(); return m;
   }
-  returnStock(actorId: string, input: { itemId: string; qty: number; projectId: string; serials?: string[]; reason?: string }): StockMovement {
+  returnStock(actorId: string, input: { itemId: string; qty: number; projectId: string; serials?: string[]; reason?: string; offBudget?: boolean; offBudgetNote?: string }): StockMovement {
     if (!this.can(actorId, "inventory.write") && !this.can(actorId, "inventory.request", input.projectId)) throw new ApiError("Not allowed", "forbidden");
     const it = this.item(input.itemId); if (!(input.qty > 0)) throw new ApiError("Quantity must be positive", "invalid");
     let serials: string[] | undefined;
     if (it.isSerialised) { serials = (input.serials ?? []).map((s) => s.trim()).filter(Boolean); if (serials.length !== input.qty) throw new ApiError(`${input.qty} serials required`, "invalid");
       const bad = serials.find((s) => !this.assets.some((a) => a.serial === s && a.projectId === input.projectId && a.status === "installed")); if (bad) throw new ApiError(`Serial ${bad} is not installed on this project`, "invalid"); }
+    const offNote = input.offBudget ? this.offBudgetNote(input.offBudgetNote) : undefined;
     const wac = this.wacOf(it.id); const at = this.now();
     const m: StockMovement = { id: this.id("mv"), itemId: it.id, movementType: "return", qty: input.qty, locationToId: this.mainLocationId() ?? "", unitCost: wac, totalCost: round(input.qty * wac), projectId: input.projectId,
-      sourceRef: { model: "Return", id: this.id("rt"), label: input.reason?.trim() || "Unused parts returned" }, serials, createdBy: actorId, createdAt: at, reviewStatus: "pending", submittedBy: actorId, submittedAt: at, reviewVersion: 1 };
+      sourceRef: { model: "Return", id: this.id("rt"), label: input.reason?.trim() || "Unused parts returned" }, serials, createdBy: actorId, createdAt: at, reviewStatus: "pending", submittedBy: actorId, submittedAt: at, reviewVersion: 1,
+      ...(input.offBudget ? { offBudget: true, offBudgetNote: offNote } : {}) };
     this.movements.push(m);
-    this.log(input.projectId, actorId, "stock_movement", `Return requested — ${it.name} × ${input.qty} (pending check)`, undefined, { model: "StockMovement", id: m.id });
+    this.log(input.projectId, actorId, "stock_movement", `Return requested — ${it.name} × ${input.qty}${input.offBudget ? " · not credited to the project" : ""} (pending check)`, undefined, { model: "StockMovement", id: m.id });
+    this.emit(); return m;
+  }
+  /** Whether a project's stock counts against its budget. Akanimo, 2026-11-26: 60 panels issued to Asokoro put
+   *  ₦9M on a ₦9.8M budget; the panels are on the roof, but the cost is not the project's. Off the budget, the stock
+   *  still counts as installed; only the actual goes. Back on, the actual returns at the movement's own cost. */
+  setOffBudget(actorId: string, movementId: string, off: boolean, note?: string): StockMovement {
+    const m = this.movements.find((x) => x.id === movementId); if (!m) throw new ApiError("Stock movement not found", "not_found");
+    if (!this.can(actorId, "cost.check", m.projectId) && !this.can(actorId, "record.void", m.projectId)) throw new ApiError("Only Finance, a Tech Lead or a Director can change what counts against a budget", "forbidden");
+    if (!(m.movementType === "issue" || m.movementType === "return") || !m.projectId) throw new ApiError("Only stock issued to or returned from a project touches its budget", "invalid");
+    if (m.voidedAt) throw new ApiError("That movement was removed", "conflict");
+    if (!!m.offBudget === off) throw new ApiError(off ? "It is already kept off the budget" : "It already counts in the budget", "conflict");
+    const why = (note ?? "").trim(); if (off && !why) throw new ApiError("Say why this stock is not a cost to the project", "invalid");
+    const at = this.now(); const label = `${this.itemName(m.itemId)} × ${m.qty}`;
+    if (off) { m.offBudget = true; m.offBudgetNote = why; } else { delete m.offBudget; delete m.offBudgetNote; }
+    if (m.reviewStatus === "checked") {
+      this.actuals = this.actuals.filter((x) => !(x.sourceRef.model === "StockMovement" && x.sourceRef.id === m.id));
+      if (!off) this.postMovementActual(m, actorId, m.checkedAt ?? at);
+    }
+    this.log(m.projectId, actorId, "stock_movement", off ? `Kept off the budget — ${label} · ${this.fmt(m.totalCost)}` : `Counted in the budget again — ${label} · ${this.fmt(m.totalCost)}`, off ? why : undefined, { model: "StockMovement", id: m.id });
+    this.emit(); return m;
+  }
+  /** Change an item's unit price. A ledger row like any other — nothing moves, Finance or a Tech Lead checks it, and
+   *  only then does the weighted-average cost become the new price. Stock already issued keeps the cost it went out at. */
+  revalueItem(actorId: string, itemId: string, input: { unitCost: number; reason?: string }): StockMovement {
+    if (!this.can(actorId, "inventory.write") && !this.can(actorId, "cost.check")) throw new ApiError("Only the Store Keeper or Finance can change a unit price", "forbidden");
+    const it = this.item(itemId); const price = Number(input.unitCost);
+    if (!Number.isFinite(price) || price < 0) throw new ApiError("The price must be zero or more", "invalid");
+    const old = this.wacOf(it.id);
+    if (round(price) === round(old)) throw new ApiError(`${it.name} is already ${this.fmt(old)} per ${it.unit}`, "invalid");
+    if (this.movements.some((x) => x.itemId === it.id && x.movementType === "revaluation" && x.reviewStatus === "pending" && !x.voidedAt)) throw new ApiError(`A price update for ${it.name} is already waiting for a check`, "conflict");
+    const onHand = this.balances().filter((b) => b.itemId === it.id).reduce((s, b) => s + b.qtyOnHand, 0);
+    const at = this.now(); const why = input.reason?.trim() || undefined;
+    const m: StockMovement = { id: this.id("mv"), itemId: it.id, movementType: "revaluation", qty: onHand, unitCost: round(price), totalCost: round(onHand * (price - old)),
+      sourceRef: { model: "PriceUpdate", id: this.id("pu"), label: `${this.fmt(old)} → ${this.fmt(price)} per ${it.unit}` }, reason: why, createdBy: actorId, createdAt: at,
+      reviewStatus: "pending", submittedBy: actorId, submittedAt: at, reviewVersion: 1 };
+    this.movements.push(m);
+    this.log(undefined, actorId, "stock_movement", `Price update requested — ${it.name}: ${this.fmt(old)} → ${this.fmt(price)} per ${it.unit} (pending check)`, why, { model: "StockMovement", id: m.id });
     this.emit(); return m;
   }
   // ---- period summaries: one Claude paragraph per project and window, reused for 48 h ----
@@ -1278,6 +1323,39 @@ export class MockApi {
       reviewStatus: "pending", submittedBy: actorId, submittedAt: at, reviewVersion: 1 };
     this.expenses.push(e);
     this.log(projectId, actorId, "expense", `Expense logged — ${description} · ${this.fmt(e.amount)} (pending Finance check)`, e.payee, { model: "Expense", id: e.id });
+    this.emit(); return e;
+  }
+  /** Correct an expense: amount, date, budget line, payee, what for. Whatever its state, the edited version goes back to
+   *  Finance — a checked expense loses its actual until it is checked again. The person who logged it, Finance, a Tech
+   *  Lead or a Director may edit; the timeline says what changed. */
+  editExpense(actorId: string, expenseId: string, input: { amount?: number; date?: string; costItemId?: string | null; category?: CostCategory; payee?: string; description?: string }): Expense {
+    const e = this.expenses.find((x) => x.id === expenseId); if (!e) throw new ApiError("Expense not found", "not_found");
+    this.require(actorId, "expense.create", e.projectId);
+    if (e.createdBy !== actorId && e.submittedBy !== actorId && !this.can(actorId, "cost.check", e.projectId) && !this.can(actorId, "record.void", e.projectId))
+      throw new ApiError("Only the person who logged it, Finance, a Tech Lead or a Director can edit an expense", "forbidden");
+    if (e.voidedAt) throw new ApiError("That expense was removed", "conflict");
+    if (this.raw(e.projectId).stage >= 8) throw new ApiError("This project is closed", "invalid");
+    const lineOf = (ciId: string | undefined, cat: CostCategory) => (ciId && this.costItems.find((c) => c.id === ciId)?.label) || COST_CATEGORY_LABEL[cat];
+    const changes: string[] = [];
+    let amount = e.amount; if (input.amount !== undefined) { if (!(Number(input.amount) > 0)) throw new ApiError("Amount must be positive", "invalid"); amount = round(Number(input.amount)); if (amount !== e.amount) changes.push(`amount ${this.fmt(e.amount)} → ${this.fmt(amount)}`); }
+    let date = e.date; if (input.date && input.date !== e.date) { date = input.date; changes.push(`date ${e.date} → ${date}`); }
+    let costItemId = e.costItemId; let category = e.category;
+    if (input.costItemId) {
+      const ci = this.costItems.find((c) => c.id === input.costItemId);
+      if (!ci || ci.projectId !== e.projectId || ci.reviewStatus !== "checked" || ci.voidedAt) throw new ApiError("Pick a checked budget line on this project", "invalid");
+      costItemId = ci.id; category = ci.category;
+    } else if (input.costItemId === null || input.costItemId === "") { costItemId = undefined; category = input.category ?? e.category; }
+    else if (input.category !== undefined && !costItemId) category = input.category;
+    if (!category || !(category in COST_CATEGORY_LABEL)) throw new ApiError(`Category must be one of: ${Object.keys(COST_CATEGORY_LABEL).join(", ")}`, "invalid");
+    if (costItemId !== e.costItemId || category !== e.category) changes.push(`budget line ${lineOf(e.costItemId, e.category)} → ${lineOf(costItemId, category)}`);
+    let payee = e.payee; if (input.payee !== undefined) { const v = input.payee.trim() || undefined; if (v !== e.payee) { payee = v; changes.push(`paid to ${v ?? "—"}`); } }
+    let description = e.description; if (input.description !== undefined) { const v = input.description.trim().slice(0, 200); if (!v) throw new ApiError("Say what the money was spent on", "invalid"); if (v !== e.description) { description = v; changes.push(`what for: ${v}`); } }
+    if (!changes.length) throw new ApiError("Nothing changed", "invalid");
+    const wasChecked = e.reviewStatus === "checked"; const at = this.now();
+    this.actuals = this.actuals.filter((x) => !(x.sourceRef.model === "Expense" && x.sourceRef.id === e.id));
+    Object.assign(e, { amount, date, costItemId, category, payee, description, updatedAt: at, updatedBy: actorId,
+      reviewStatus: "pending", submittedBy: actorId, submittedAt: at, reviewVersion: e.reviewVersion + 1, checkedBy: undefined, checkedAt: undefined, checkComment: undefined });
+    this.log(e.projectId, actorId, "expense", `Expense edited — ${description}: ${changes.join("; ")}${wasChecked ? " · back to Finance check" : ""}`, undefined, { model: "Expense", id: e.id });
     this.emit(); return e;
   }
 
@@ -1365,20 +1443,26 @@ export class MockApi {
   private postMovementEffects(m: StockMovement, actorId: string) {
     const at = this.now(); const it = this.item(m.itemId);
     if (m.movementType === "issue") {
-      const p = m.projectId ? this.raw(m.projectId) : undefined;
       (m.serials ?? []).forEach((s) => { const a = this.assets.find((x) => x.serial === s); if (!a) return; a.status = "installed"; a.projectId = m.projectId; a.installDate = at; a.locationId = undefined; a.updatedAt = at; a.updatedBy = actorId;
         if (it.warrantyMonths) { a.warrantyStart = at.slice(0, 10); const e = new Date(at); e.setMonth(e.getMonth() + it.warrantyMonths); a.warrantyEnd = e.toISOString().slice(0, 10); } });
-      if (m.projectId) this.actuals.push({ id: this.id("act"), projectId: m.projectId, category: p && p.stage >= 7 ? "om" : "equipment", source: "issue", sourceRef: { model: "StockMovement", id: m.id, label: `${it.name} × ${m.qty}` },
-        amount: m.totalCost, date: at, attachmentIds: m.attachmentIds ?? [], createdBy: actorId });
+      this.postMovementActual(m, actorId, at);
     }
     if (m.movementType === "transfer") {
       (m.serials ?? []).forEach((s) => { const a = this.assets.find((x) => x.serial === s); if (a && a.status === "in_stock") { a.locationId = m.locationToId; a.updatedAt = at; a.updatedBy = actorId; } });
     }
     if (m.movementType === "return") {
       (m.serials ?? []).forEach((s) => { const a = this.assets.find((x) => x.serial === s); if (!a) return; a.status = "in_stock"; a.projectId = undefined; a.locationId = m.locationToId; a.updatedAt = at; a.updatedBy = actorId; });
-      if (m.projectId) this.actuals.push({ id: this.id("act"), projectId: m.projectId, category: "equipment", source: "return", sourceRef: { model: "StockMovement", id: m.id, label: `${it.name} × ${m.qty} returned` },
-        amount: -m.totalCost, date: at, attachmentIds: [], createdBy: actorId });
+      this.postMovementActual(m, actorId, at);
     }
+  }
+  /** The project actual for a checked issue (a cost) or return (a credit) — unless it is kept off the budget. */
+  private postMovementActual(m: StockMovement, actorId: string, date: string) {
+    if (!m.projectId || m.offBudget || !(m.movementType === "issue" || m.movementType === "return")) return;
+    const it = this.item(m.itemId); const p = this.raw(m.projectId);
+    if (m.movementType === "issue") this.actuals.push({ id: this.id("act"), projectId: m.projectId, category: p.stage >= 7 ? "om" : "equipment", source: "issue", sourceRef: { model: "StockMovement", id: m.id, label: `${it.name} × ${m.qty}` },
+      amount: m.totalCost, date, attachmentIds: m.attachmentIds ?? [], createdBy: actorId });
+    else this.actuals.push({ id: this.id("act"), projectId: m.projectId, category: "equipment", source: "return", sourceRef: { model: "StockMovement", id: m.id, label: `${it.name} × ${m.qty} returned` },
+      amount: -m.totalCost, date, attachmentIds: [], createdBy: actorId });
   }
   writeOff(actorId: string, input: { itemId: string; qty: number; reason: string; serials?: string[]; attachmentIds: string[]; projectId?: string }): StockMovement {
     this.require(actorId, "inventory.write");
@@ -1511,7 +1595,7 @@ export class MockApi {
   /** Fix what an item IS after the fact: its kind (a drill that landed as "other" becomes a tool and moves into
    *  Tools & PPE), its name, unit, or reorder figures. Item description, not a ledger quantity, so anyone who can
    *  take stock in can do it and nothing goes for review. */
-  updateItem(actorId: string, itemId: string, input: { name?: string; category?: AssetType; unit?: string; reorderLevel?: number; reorderQty?: number }): InventoryItem {
+  updateItem(actorId: string, itemId: string, input: { name?: string; category?: AssetType; unit?: string; reorderLevel?: number; reorderQty?: number; isActive?: boolean }): InventoryItem {
     this.require(actorId, "inventory.write");
     const it = this.item(itemId);
     if (input.category !== undefined) {
@@ -1526,6 +1610,15 @@ export class MockApi {
     if (input.unit !== undefined) it.unit = input.unit.trim() || "pcs";
     if (input.reorderLevel !== undefined) { if (input.reorderLevel < 0) throw new ApiError("Reorder figures cannot be negative", "invalid"); it.reorderLevel = input.reorderLevel; }
     if (input.reorderQty !== undefined) { if (input.reorderQty < 0) throw new ApiError("Reorder figures cannot be negative", "invalid"); it.reorderQty = input.reorderQty; }
+    // Retire a duplicate or an item no longer stocked. Only at zero, so nothing in the ledger is hidden by it.
+    if (input.isActive !== undefined && input.isActive !== (it.isActive !== false)) {
+      if (!input.isActive) {
+        const held = this.balances().filter((b) => b.itemId === it.id).reduce((s, b) => s + b.qtyOnHand, 0);
+        if (held !== 0) throw new ApiError(`${it.name} still has ${held} ${it.unit} in stock — retire it once it is at zero`, "conflict");
+        if (this.movements.some((m) => m.itemId === it.id && m.reviewStatus === "pending" && !m.voidedAt)) throw new ApiError(`${it.name} has stock movements waiting for a check`, "conflict");
+      }
+      it.isActive = input.isActive;
+    }
     this.emit(); return it;
   }
   addLocation(actorId: string, input: { name: string; type: StockLocation["type"]; custodianId?: string }): StockLocation {

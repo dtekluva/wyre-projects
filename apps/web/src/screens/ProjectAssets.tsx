@@ -18,6 +18,9 @@ export function ProjectAssets() {
   const [itemId, setItemId] = useState(api.items[0]?.id ?? ""); const [qty, setQty] = useState("1"); const [sel, setSel] = useState<string[]>([]); const [label, setLabel] = useState("");
   const it = itemId ? api.item(itemId) : undefined; const avail = it ? api.available(it.id) : 0; const serialsInStock = it?.isSerialised ? api.inStockSerials(it.id) : [];
   const [rItem, setRItem] = useState(""); const [rQty, setRQty] = useState("1"); const [rSel, setRSel] = useState<string[]>([]); const [rWhy, setRWhy] = useState("");
+  // Akanimo, 2026-11-26: stock can go to a project without its cost counting against the budget (client-supplied,
+  // paid for elsewhere, past usage being recorded). It still counts as installed.
+  const [charge, setCharge] = useState(true); const [offWhy, setOffWhy] = useState(""); const [rCredit, setRCredit] = useState(true); const [rOffWhy, setROffWhy] = useState("");
   const installedItems = Array.from(new Set(assets.filter((a) => a.status === "installed").map((a) => a.inventoryItemId)));
   const soon = (d?: string) => d && new Date(d).getTime() - Date.now() < 90 * 86400000;
   return (
@@ -36,22 +39,26 @@ export function ProjectAssets() {
           ? <div className="card"><div className="card__head"><div className="card__title">Request stock from the store</div><span className="sm muted">the store keeper hands over · that is the check</span></div>
               <div className="card__body"><RequestForm projectId={p.id} /></div></div>
           : <div className="card"><div className="card__head"><div className="card__title">Issue stock to this project</div><span className="sm muted">→ Tech Lead / Finance check</span></div>
-          <div className="card__body">{canIssue ? <form className="stack" onSubmit={(e) => { e.preventDefault(); if (safe(() => { api.issueStock(user.id, { itemId, qty: it?.isSerialised ? sel.length : Number(qty), projectId: p.id, serials: sel, label }); }, "Issue submitted — pending check")) { setSel([]); setLabel(""); } }}>
-            <label className="ns-field"><span className="ns-field__label">Item</span><select className="ns-input" value={itemId} onChange={(e) => { setItemId(e.target.value); setSel([]); }}>{api.items.map((i) => <option key={i.id} value={i.id}>{i.name} — {api.available(i.id)} {i.unit} @ {naira(api.wacOf(i.id))}</option>)}</select></label>
+          <div className="card__body">{canIssue ? <form className="stack" onSubmit={(e) => { e.preventDefault(); if (safe(() => { api.issueStock(user.id, { itemId, qty: it?.isSerialised ? sel.length : Number(qty), projectId: p.id, serials: sel, label, ...(charge ? {} : { offBudget: true, offBudgetNote: offWhy }) }); }, charge ? "Issue submitted — pending check" : "Issue submitted — pending check, not charged to the project")) { setSel([]); setLabel(""); setCharge(true); setOffWhy(""); } }}>
+            <label className="ns-field"><span className="ns-field__label">Item</span><select className="ns-input" value={itemId} onChange={(e) => { setItemId(e.target.value); setSel([]); }}>{api.items.filter((i) => i.isActive !== false || i.id === itemId).map((i) => <option key={i.id} value={i.id}>{i.name} — {api.available(i.id)} {i.unit} @ {naira(api.wacOf(i.id))}</option>)}</select></label>
             {it?.isSerialised ? <label className="ns-field"><span className="ns-field__label">Serials in stock ({serialsInStock.length}) — select {sel.length}</span>
               <select className="ns-input select-multi" multiple value={sel} onChange={(e) => setSel(Array.from(e.target.selectedOptions).map((o) => o.value))}>{serialsInStock.map((s) => <option key={s} value={s}>{s}</option>)}</select></label>
               : <label className="ns-field"><span className="ns-field__label">Quantity ({it?.unit}) · {avail} available</span><input className="ns-input" type="number" min={1} max={avail} value={qty} onChange={(e) => setQty(e.target.value)} /></label>}
             <label className="ns-field"><span className="ns-field__label">Pick list / reason</span><input className="ns-input" value={label} onChange={(e) => setLabel(e.target.value)} placeholder="Strings 1–3" /></label>
-            <div><button className="ns-btn ns-btn--primary" type="submit">Issue @ WAC {naira(it ? api.wacOf(it.id) : 0)}</button></div>
+            <label className="check-line"><input type="checkbox" checked={charge} onChange={(e) => setCharge(e.target.checked)} /> Count the cost in this project's budget</label>
+            {!charge && <label className="ns-field"><span className="ns-field__label">Why not? <span className="muted">· required</span></span><input className="ns-input" value={offWhy} onChange={(e) => setOffWhy(e.target.value)} placeholder="Client supplied · paid for elsewhere · past usage from the store sheet" /></label>}
+            <div><button className="ns-btn ns-btn--primary" type="submit" disabled={!charge && !offWhy.trim()}>{charge ? `Issue @ WAC ${naira(it ? api.wacOf(it.id) : 0)}` : "Issue — not charged to the project"}</button></div>
           </form> : <Note tone="warn">Only a Store Keeper, or a PM / Field Tech on this project, can request stock.</Note>}</div></div>}
         <div className="card"><div className="card__head"><div className="card__title">Return unused stock</div><span className="sm muted">credits the project</span></div>
-          <div className="card__body">{canIssue ? <form className="stack" onSubmit={(e) => { e.preventDefault(); if (safe(() => { const ri = api.item(rItem); api.returnStock(user.id, { itemId: rItem, qty: ri.isSerialised ? rSel.length : Number(rQty), projectId: p.id, serials: rSel, reason: rWhy }); }, "Return submitted — pending check")) { setRSel([]); setRWhy(""); } }}>
+          <div className="card__body">{canIssue ? <form className="stack" onSubmit={(e) => { e.preventDefault(); if (safe(() => { const ri = api.item(rItem); api.returnStock(user.id, { itemId: rItem, qty: ri.isSerialised ? rSel.length : Number(rQty), projectId: p.id, serials: rSel, reason: rWhy, ...(rCredit ? {} : { offBudget: true, offBudgetNote: rOffWhy }) }); }, "Return submitted — pending check")) { setRSel([]); setRWhy(""); setRCredit(true); setROffWhy(""); } }}>
             <label className="ns-field"><span className="ns-field__label">Item</span><select className="ns-input" value={rItem} onChange={(e) => { setRItem(e.target.value); setRSel([]); }}><option value="">—</option>{api.items.map((i) => <option key={i.id} value={i.id}>{i.name}</option>)}</select></label>
             {rItem && api.item(rItem).isSerialised ? <label className="ns-field"><span className="ns-field__label">Installed serials — select {rSel.length}</span>
               <select className="ns-input select-multi" multiple value={rSel} onChange={(e) => setRSel(Array.from(e.target.selectedOptions).map((o) => o.value))}>{assets.filter((a) => a.inventoryItemId === rItem && a.status === "installed").map((a) => <option key={a.serial} value={a.serial}>{a.serial}</option>)}</select></label>
               : <label className="ns-field"><span className="ns-field__label">Quantity</span><input className="ns-input" type="number" min={1} value={rQty} onChange={(e) => setRQty(e.target.value)} /></label>}
             <label className="ns-field"><span className="ns-field__label">Reason</span><input className="ns-input" value={rWhy} onChange={(e) => setRWhy(e.target.value)} /></label>
-            <div><button className="ns-btn ns-btn--secondary" type="submit" disabled={!rItem}>Return to warehouse</button></div>
+            <label className="check-line"><input type="checkbox" checked={rCredit} onChange={(e) => setRCredit(e.target.checked)} /> Credit the cost back to this project's budget</label>
+            {!rCredit && <label className="ns-field"><span className="ns-field__label">Why not? <span className="muted">· required</span></span><input className="ns-input" value={rOffWhy} onChange={(e) => setROffWhy(e.target.value)} placeholder="It was issued off the budget" /></label>}
+            <div><button className="ns-btn ns-btn--secondary" type="submit" disabled={!rItem || (!rCredit && !rOffWhy.trim())}>Return to warehouse</button></div>
             {installedItems.length === 0 && <span className="sm muted">Nothing installed to return.</span>}
           </form> : <Note tone="warn">Not allowed for your role.</Note>}</div></div>
       </div>

@@ -47,6 +47,8 @@ def balances() -> list[dict]:
                 w["qty"] -= q; add(m.location_from_id, -q)
         elif t == "transfer":
             add(m.location_from_id, -q); add(m.location_to_id, q)
+        elif t == "revaluation":
+            w["wac"] = uc
         last[m.item_id] = b.iso(m.created_at)
     items = {i.id: i for i in InventoryItem.objects.all()}
     out = []
@@ -134,11 +136,20 @@ def issue_stock(actor: User, input: dict) -> StockMovement:
     if qty > avail:
         raise ApiError(f"Only {avail.normalize():f} {it.unit} of {it.name} available at {loc.name} — no negative stock", "invalid")
     serials = validate_serials(it, qty, input.get("serials"), loc.id)
+    off = bool(input.get("offBudget")); note = _off_budget_note(input.get("offBudgetNote")) if off else None
     wac = wac_of(it.id); at = b.now()
     m = _pending_movement(actor, at, input, item=it, movement_type="issue", qty=qty, location_from=loc, unit_cost=wac, total_cost=b.round2(qty * wac), project_id=project_id,
-                          source_ref={"model": "PickList", "id": f"pl_{at.strftime('%Y%m%d%H%M%S%f')}", "label": b.clean(input.get("label")) or "Pick list"}, serials=serials)
-    b.log(project_id, actor, "stock_movement", f"Issue requested — {it.name} × {qty.normalize():f} @ {b.fmt(wac)} (pending check)", None, {"model": "StockMovement", "id": m.id})
+                          source_ref={"model": "PickList", "id": f"pl_{at.strftime('%Y%m%d%H%M%S%f')}", "label": b.clean(input.get("label")) or "Pick list"}, serials=serials,
+                          off_budget=off, off_budget_note=note)
+    b.log(project_id, actor, "stock_movement", f"Issue requested — {it.name} × {qty.normalize():f} @ {b.fmt(wac)}{' · not charged to the project' if off else ''} (pending check)", None, {"model": "StockMovement", "id": m.id})
     return m
+
+
+def _off_budget_note(note) -> str:
+    v = b.clean(note)
+    if not v:
+        raise ApiError("Say why this stock is not a cost to the project", "invalid")
+    return v[:300]
 
 
 @transaction.atomic
@@ -158,10 +169,67 @@ def return_stock(actor: User, input: dict) -> StockMovement:
         for s in serials:
             if not Asset.objects.filter(serial=s, project_id=project_id, status="installed").exists():
                 raise ApiError(f"Serial {s} is not installed on this project", "invalid")
+    off = bool(input.get("offBudget")); note = _off_budget_note(input.get("offBudgetNote")) if off else None
     wac = wac_of(it.id); at = b.now(); wh = b.default_warehouse()
     m = _pending_movement(actor, at, input, item=it, movement_type="return", qty=qty, location_to=wh, unit_cost=wac, total_cost=b.round2(qty * wac), project_id=project_id,
-                          source_ref={"model": "Return", "id": f"rt_{at.strftime('%Y%m%d%H%M%S%f')}", "label": b.clean(input.get("reason")) or "Unused parts returned"}, serials=serials)
-    b.log(project_id, actor, "stock_movement", f"Return requested — {it.name} × {qty.normalize():f} (pending check)", None, {"model": "StockMovement", "id": m.id})
+                          source_ref={"model": "Return", "id": f"rt_{at.strftime('%Y%m%d%H%M%S%f')}", "label": b.clean(input.get("reason")) or "Unused parts returned"}, serials=serials,
+                          off_budget=off, off_budget_note=note)
+    b.log(project_id, actor, "stock_movement", f"Return requested — {it.name} × {qty.normalize():f}{' · not credited to the project' if off else ''} (pending check)", None, {"model": "StockMovement", "id": m.id})
+    return m
+
+
+@transaction.atomic
+def set_off_budget(actor: User, movement_id: Optional[str], off, note: Optional[str] = None) -> StockMovement:
+    """Whether a project's stock counts against its budget (Akanimo, 2026-11-26: 60 panels put ₦9M on Asokoro's ₦9.8M
+    budget; they are on the roof, but the cost is not the project's). Off: the actual goes, the stock stays installed.
+    Back on: the actual returns at the movement's own cost. Mirrors MockApi.setOffBudget."""
+    m = b.get_or_404(StockMovement, movement_id, "Stock movement")
+    if not rbac.can(actor, "cost.check", m.project_id) and not rbac.can(actor, "record.void", m.project_id):
+        raise ApiError("Only Finance, a Tech Lead or a Director can change what counts against a budget", "forbidden")
+    if m.movement_type not in ("issue", "return") or not m.project_id:
+        raise ApiError("Only stock issued to or returned from a project touches its budget", "invalid")
+    if m.voided_at:
+        raise ApiError("That movement was removed", "conflict")
+    off = bool(off)
+    if bool(m.off_budget) == off:
+        raise ApiError("It is already kept off the budget" if off else "It already counts in the budget", "conflict")
+    why = b.clean(note)
+    if off and not why:
+        raise ApiError("Say why this stock is not a cost to the project", "invalid")
+    at = b.now(); label = f"{m.item.name} × {b.dec(m.qty).normalize():f}"
+    m.off_budget = off; m.off_budget_note = why[:300] if off else None
+    m.save(update_fields=["off_budget", "off_budget_note"])
+    if m.review_status == "checked":
+        Actual.objects.filter(source_ref__model="StockMovement", source_ref__id=m.id).delete()
+        if not off:
+            post_movement_actual(m, actor, m.checked_at or at)
+    b.log(m.project_id, actor, "stock_movement", f"{'Kept off the budget' if off else 'Counted in the budget again'} — {label} · {b.fmt(m.total_cost)}",
+          why if off else None, {"model": "StockMovement", "id": m.id})
+    return m
+
+
+@transaction.atomic
+def revalue_item(actor: User, item_id: Optional[str], input: dict) -> StockMovement:
+    """Change an item's unit price. A ledger row like any other — nothing moves, it is checked, and only then does the
+    weighted-average cost become the new price. Stock already issued keeps the cost it went out at. Mirrors MockApi.revalueItem."""
+    if not rbac.can(actor, "inventory.write") and not rbac.can(actor, "cost.check"):
+        raise ApiError("Only the Store Keeper or Finance can change a unit price", "forbidden")
+    it = b.item(item_id)
+    if input.get("unitCost") in (None, ""):
+        raise ApiError("Enter the new price", "invalid")
+    price = b.dec(input.get("unitCost"), Decimal("-1"))
+    if price < 0:
+        raise ApiError("The price must be zero or more", "invalid")
+    old = wac_of(it.id)
+    if b.round2(price) == b.round2(old):
+        raise ApiError(f"{it.name} is already {b.fmt(old)} per {it.unit}", "invalid")
+    if StockMovement.objects.filter(item=it, movement_type="revaluation", review_status="pending", voided_at__isnull=True).exists():
+        raise ApiError(f"A price update for {it.name} is already waiting for a check", "conflict")
+    on_hand = sum((b.dec(x["qtyOnHand"]) for x in balances() if x["itemId"] == it.id), Decimal("0"))
+    at = b.now(); why = b.clean(input.get("reason")) or None
+    m = _pending_movement(actor, at, input, item=it, movement_type="revaluation", qty=on_hand, unit_cost=b.round2(price), total_cost=b.round2(on_hand * (price - old)),
+                          source_ref={"model": "PriceUpdate", "id": f"pu_{at.strftime('%Y%m%d%H%M%S%f')}", "label": f"{b.fmt(old)} → {b.fmt(price)} per {it.unit}"}, reason=why)
+    b.log(None, actor, "stock_movement", f"Price update requested — {it.name}: {b.fmt(old)} → {b.fmt(price)} per {it.unit} (pending check)", why, {"model": "StockMovement", "id": m.id})
     return m
 
 
@@ -189,10 +257,7 @@ def post_movement_effects(m: StockMovement, actor: User) -> None:
             if it.warranty_months:
                 a.warranty_start = at.date(); a.warranty_end = add_months(at.date(), it.warranty_months)
             a.save()
-        if m.project_id:
-            Actual.objects.create(project_id=m.project_id, category="om" if p and p.stage >= 7 else "equipment", source="issue",
-                                  source_ref={"model": "StockMovement", "id": m.id, "label": f"{it.name} × {b.dec(m.qty).normalize():f}"},
-                                  amount=m.total_cost, date=at, attachment_ids=m.attachment_ids or [], created_by=actor)
+        post_movement_actual(m, actor, at)
     if m.movement_type == "transfer":
         for s in (m.serials or []):
             a = Asset.objects.filter(serial=s, status="in_stock").first()
@@ -203,10 +268,23 @@ def post_movement_effects(m: StockMovement, actor: User) -> None:
             a = Asset.objects.filter(serial=s).first()
             if a:
                 a.status = "in_stock"; a.project = None; a.location_id = m.location_to_id; b.stamp(a, actor, at); a.save()
-        if m.project_id:
-            Actual.objects.create(project_id=m.project_id, category="equipment", source="return",
-                                  source_ref={"model": "StockMovement", "id": m.id, "label": f"{it.name} × {b.dec(m.qty).normalize():f} returned"},
-                                  amount=-b.dec(m.total_cost), date=at, attachment_ids=[], created_by=actor)
+        post_movement_actual(m, actor, at)
+
+
+def post_movement_actual(m: StockMovement, actor: User, date) -> None:
+    """The project actual for a checked issue (a cost) or return (a credit) — unless it is kept off the budget."""
+    if not m.project_id or m.off_budget or m.movement_type not in ("issue", "return"):
+        return
+    it = m.item; qty = f"{b.dec(m.qty).normalize():f}"
+    if m.movement_type == "issue":
+        p = m.project
+        Actual.objects.create(project_id=m.project_id, category="om" if p and p.stage >= 7 else "equipment", source="issue",
+                              source_ref={"model": "StockMovement", "id": m.id, "label": f"{it.name} × {qty}"},
+                              amount=m.total_cost, date=date, attachment_ids=m.attachment_ids or [], created_by=actor)
+    else:
+        Actual.objects.create(project_id=m.project_id, category="equipment", source="return",
+                              source_ref={"model": "StockMovement", "id": m.id, "label": f"{it.name} × {qty} returned"},
+                              amount=-b.dec(m.total_cost), date=date, attachment_ids=[], created_by=actor)
 
 
 @transaction.atomic
@@ -429,6 +507,9 @@ def find_or_create_item(name: str, unit: str = "", serialised: bool = False, cat
                 it.unit = unit; changed.append("unit")
             if category and it.category != category:
                 it.category = category; changed.append("category")
+            if not it.is_active:
+                # stock arrived under a retired name — it is stocked again
+                it.is_active = True; changed.append("is_active")
             if changed:
                 it.save(update_fields=changed)
             return it
@@ -450,6 +531,15 @@ def update_item(actor: User, item_id: str, input: dict) -> InventoryItem:
     b.require(actor, "inventory.write")
     it = b.item(item_id)
     changed: list[str] = []
+    if input.get("isActive") is not None and bool(input.get("isActive")) != bool(it.is_active):
+        # Retire a duplicate or an item no longer stocked — only at zero, so nothing in the ledger is hidden by it.
+        if not input.get("isActive"):
+            held = sum((b.dec(x["qtyOnHand"]) for x in balances() if x["itemId"] == it.id), Decimal("0"))
+            if held != 0:
+                raise ApiError(f"{it.name} still has {held.normalize():f} {it.unit} in stock — retire it once it is at zero", "conflict")
+            if StockMovement.objects.filter(item=it, review_status="pending", voided_at__isnull=True).exists():
+                raise ApiError(f"{it.name} has stock movements waiting for a check", "conflict")
+        it.is_active = bool(input.get("isActive")); changed.append("is_active")
     if input.get("category") is not None:
         category = b.clean(input.get("category"))
         if category not in ASSET_TYPES:

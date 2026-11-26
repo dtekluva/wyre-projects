@@ -138,7 +138,8 @@ def asset(a: Asset) -> dict:
 def movement(m: StockMovement) -> dict:
     return {"id": m.id, "itemId": m.item_id, "movementType": m.movement_type, "qty": num(m.qty), "locationFromId": m.location_from_id, "locationToId": m.location_to_id,
             "unitCost": num(m.unit_cost), "totalCost": num(m.total_cost), "projectId": m.project_id, "sourceRef": m.source_ref, "reason": m.reason, "serials": m.serials,
-            "attachmentIds": m.attachment_ids, "createdBy": m.created_by_id, "createdAt": iso(m.created_at), "approvalId": m.approval_id, **review(m), **void(m)}
+            "attachmentIds": m.attachment_ids, "createdBy": m.created_by_id, "createdAt": iso(m.created_at), "approvalId": m.approval_id,
+            **({"offBudget": True, "offBudgetNote": m.off_budget_note} if m.off_budget else {}), **review(m), **void(m)}
 
 
 def actual(a: Actual) -> dict:
