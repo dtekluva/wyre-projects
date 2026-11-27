@@ -6,7 +6,7 @@ import { VoidControl, VoidedNote } from "../components/VoidControl";
 import { ToolsCard } from "../components/ToolsCard";
 import { StockRequestsCard } from "../components/StockRequests";
 import { DateRangePicker, useDateRange } from "../components/DateRange";
-import { ItemDialog } from "../components/LedgerActions";
+import { HideDialog, HideIcon, ItemDialog } from "../components/LedgerActions";
 import { useApi } from "../lib/useApi";
 import { useWaitFor } from "../lib/useWaitFor";
 import { useAuth } from "../lib/auth";
@@ -20,7 +20,7 @@ export function Inventory() {
   const mainLoc = api.mainLocationId();
   const bal = api.balances().filter((b) => b.locationId === mainLoc); const sv = api.stockValue();
   const [focus, setFocus] = useState<string>(""); const [type, setType] = useState<"" | MovementType>("");
-  const [editing, setEditing] = useState<string>(""); const [showRetired, setShowRetired] = useState(false);
+  const [editing, setEditing] = useState<string>(""); const [hiding, setHiding] = useState<string>(""); const [showRetired, setShowRetired] = useState(false);
   const active = api.items.filter((i) => i.isActive !== false); const retired = api.items.length - active.length;
   const canEditItem = api.can(user.id, "inventory.write") || api.can(user.id, "cost.check");
   const dr = useDateRange("all");
@@ -52,9 +52,10 @@ export function Inventory() {
       <StockRequestsCard />
       <ReceiveFromNote />
       <ToolsCard />
-      <div className="card table--wrap"><div className="card__head"><div className="card__title">Stock on hand</div><span className="sm muted">click a row to filter the ledger{canEditItem ? " · ✎ to rename, re-price or retire" : ""}</span>
-          {retired > 0 && <button className="ns-btn ns-btn--ghost ns-btn--sm right" onClick={() => setShowRetired(!showRetired)}>{showRetired ? "Hide" : "Show"} {retired} retired</button>}</div>
-        <table className="table"><thead><tr><th>SKU</th><th>Item</th><th>Category</th><th className="num">On hand</th><th className="num">Unit cost</th><th className="num">Value</th><th className="num">Reorder at</th><th></th></tr></thead>
+      <div className="card table--wrap"><div className="card__head"><div className="card__title">Stock on hand</div><span className="sm muted">click a row to filter the ledger{canEditItem ? " · ✎ change on hand, price or name · hide what is not stocked" : ""}</span>
+          {retired > 0 && <button className="ns-btn ns-btn--ghost ns-btn--sm right" onClick={() => setShowRetired(!showRetired)}>{showRetired ? "Hide" : "Show"} {retired} hidden</button>}</div>
+        {/* No SKU column (Akanimo, 2026-11-27): the SKU is derived from the name, so it only repeated it in capitals. */}
+        <table className="table"><thead><tr><th>Item</th><th>Category</th><th className="num">On hand</th><th className="num">Unit cost</th><th className="num">Value</th><th className="num">Reorder at</th><th></th><th></th></tr></thead>
           <tbody>{(showRetired ? api.items : active).map((it) => { 
             // An item exists the moment stock is submitted, but its movement is still PENDING, so it has
             // no balance row yet. The old `!` assertion crashed the entire page on that first submit —
@@ -62,16 +63,23 @@ export function Inventory() {
             const b = bal.find((x) => x.itemId === it.id)
               ?? { itemId: it.id, locationId: mainLoc ?? "", qtyOnHand: 0, wacUnitCost: 0, value: 0, belowReorder: false };
            const av = api.available(it.id); return <tr key={it.id} className={it.isActive === false ? "row--retired" : ""} onClick={() => setFocus(focus === it.id ? "" : it.id)} style={{ cursor: "pointer", background: focus === it.id ? "var(--ns-color-surface-selected)" : undefined }}>
-            <td className="ns-mono sm">{it.sku}</td><td>{it.name}{it.isSerialised && <span className="sm muted"> · serialised</span>}{it.isActive === false && <> <Badge variant="neutral">retired</Badge></>}
-              {canEditItem && <button type="button" className="edit-ic" title="Rename, re-price or retire" aria-label={`Edit ${it.name}`} onClick={(e) => { e.stopPropagation(); setEditing(it.id); }}>✎</button>}</td>
+            <td>{it.name}{it.isSerialised && <span className="sm muted"> · serialised</span>}{it.isActive === false && <> <Badge variant="neutral">hidden</Badge></>}</td>
             {/* The kind is editable in place: a drill that was guessed as "other" becomes a tool here and moves into
                 Tools & PPE. Item description, not a ledger quantity — no review. Click must not toggle the row filter. */}
             <td className="sm" onClick={(e) => e.stopPropagation()}>{canWrite
               ? <KindSelect value={it.category} onChange={(c) => safe(() => { api.updateItem(user.id, it.id, { category: c }); }, `${it.name} is now ${CATEGORY_LABEL[c]}`)} />
               : CATEGORY_LABEL[it.category] ?? it.category}</td>
-            <td className="num ns-mono">{b.qtyOnHand} {it.unit}{av !== b.qtyOnHand && <div className="sm muted">{av} free</div>}</td><td className="num ns-mono">{naira(b.wacUnitCost)}</td><td className="num ns-mono">{naira(b.value)}</td><td className="num ns-mono muted">{it.reorderLevel}</td>
-            <td>{b.qtyOnHand === 0 && av === 0 ? <Badge variant="neutral">awaiting check</Badge> : b.belowReorder ? <Badge variant="danger">reorder {it.reorderQty}</Badge> : b.qtyOnHand <= it.reorderLevel * 1.5 ? <Badge variant="warning">low</Badge> : null}</td></tr>; })}</tbody></table></div>
+            {/* On hand and unit cost open the editor too — that is where people look for them. */}
+            <td className={`num ns-mono${canEditItem ? " cell--edit" : ""}`} title={canEditItem ? "Change on hand" : undefined} onClick={canEditItem ? (e) => { e.stopPropagation(); setEditing(it.id); } : undefined}>{b.qtyOnHand} {it.unit}{av !== b.qtyOnHand && <div className="sm muted">{av} free</div>}</td>
+            <td className={`num ns-mono${canEditItem ? " cell--edit" : ""}`} title={canEditItem ? "Change the unit price" : undefined} onClick={canEditItem ? (e) => { e.stopPropagation(); setEditing(it.id); } : undefined}>{naira(b.wacUnitCost)}</td>
+            <td className="num ns-mono">{naira(b.value)}</td><td className="num ns-mono muted">{it.reorderLevel}</td>
+            <td>{api.movements.some((m) => m.itemId === it.id && m.reviewStatus === "pending" && !m.voidedAt) ? <Badge variant="neutral">awaiting check</Badge> : it.reorderLevel > 0 && b.belowReorder ? <Badge variant="danger">reorder {it.reorderQty}</Badge> : it.reorderLevel > 0 && b.qtyOnHand <= it.reorderLevel * 1.5 ? <Badge variant="warning">low</Badge> : null}</td>
+            <td className="nowrap" onClick={(e) => e.stopPropagation()}>{canEditItem && <button type="button" className="edit-ic" title="Change on hand, price, name or reorder figures" aria-label={`Edit ${it.name}`} onClick={() => setEditing(it.id)}>✎</button>}
+              {canWrite && (it.isActive === false
+                ? <button type="button" className="ns-btn ns-btn--ghost ns-btn--xs" onClick={() => safe(() => api.updateItem(user.id, it.id, { isActive: true }), `${it.name} is back in the lists`)}>Bring back</button>
+                : <button type="button" className="remove-ic" title="Hide — not part of the stock we keep" aria-label={`Hide ${it.name}`} onClick={() => setHiding(it.id)}><HideIcon /></button>)}</td></tr>; })}</tbody></table></div>
       {editing && api.items.some((i) => i.id === editing) && <ItemDialog it={api.item(editing)} onClose={() => setEditing("")} />}
+      {hiding && api.items.some((i) => i.id === hiding) && <HideDialog it={api.item(hiding)} onClose={() => setHiding("")} />}
 
       <div className="workspace" style={{ gridTemplateColumns: "1fr 1fr", marginTop: 20 }}>
         <div className="card"><div className="card__head"><div className="card__title">Locations</div><span className="sm muted">{locs.length}</span></div>
@@ -114,7 +122,7 @@ export function Inventory() {
               <td>{api.itemName(m.itemId)}{m.offBudget && <div className="sm muted">not charged to the project</div>}</td>
               {m.movementType === "revaluation"
                 ? <><td className="num ns-mono muted" title={`${m.qty} on hand when asked`}>—</td><td className="num ns-mono">{naira(m.unitCost)}</td><td className="num ns-mono" title="Change in stock value">{m.totalCost > 0 ? "+" : ""}{naira(m.totalCost)}</td></>
-                : <><td className={`num ns-mono ${["issue", "write_off"].includes(m.movementType) ? "warn-cell" : ""}`}>{["issue", "write_off"].includes(m.movementType) ? "−" : "+"}{m.qty}</td><td className="num ns-mono">{naira(m.unitCost)}</td><td className="num ns-mono">{naira(m.totalCost)}</td></>}
+                : <><td className={`num ns-mono ${["issue", "write_off"].includes(m.movementType) || (m.movementType === "adjustment" && m.locationFromId) ? "warn-cell" : ""}`}>{["issue", "write_off"].includes(m.movementType) || (m.movementType === "adjustment" && m.locationFromId) ? "−" : "+"}{m.qty}</td><td className="num ns-mono">{naira(m.unitCost)}</td><td className="num ns-mono">{naira(m.totalCost)}</td></>}
               <td className="sm ns-mono">{api.projectCode(m.projectId)}</td><td className="sm muted">{m.sourceRef?.label}{m.reason ? ` · ${m.reason}` : ""}</td>
                 <td><span className="row" style={{ gap: 6 }}><ReviewBadge status={m.reviewStatus} />
                   {/* The ledger is where a store keeper already is. Making them find the Review queue to

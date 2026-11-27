@@ -334,7 +334,7 @@ export class MockApi {
       push("goods_receipt", g, g.projectId, `${g.grnNumber} · ${this.vendorName(po?.vendorId)}`, `${g.lines.length} line${g.lines.length > 1 ? "s" : ""} against ${po?.poNumber}`, this.grnValue(g)); });
     // "receipt" included: a receipt against a PO arrives already checked, but stock taken in without
     // one is pending and has to be reviewable. Mirrors the backend queryset in review._collect.
-    this.movements.filter((m) => ["receipt", "issue", "return", "transfer", "revaluation"].includes(m.movementType) && m.sourceRef?.model !== "SiteVisit").forEach((m) =>
+    this.movements.filter((m) => ["receipt", "issue", "return", "transfer", "revaluation", "adjustment"].includes(m.movementType) && m.sourceRef?.model !== "SiteVisit").forEach((m) =>
       push("stock_movement", m, m.projectId, this.movementTitle(m, " · "), [m.sourceRef?.label, m.offBudget ? "not charged to the project" : ""].filter(Boolean).join(" · "), m.totalCost));
     this.costItems.forEach((c) => push("cost_item", c, c.projectId, c.label, `Budget line · ${COST_CATEGORY_LABEL[c.category]}`, c.plannedAmount));
     this.expenses.forEach((e) => push("expense", e, e.projectId, `Expense · ${e.description}`, `${COST_CATEGORY_LABEL[e.category]} · ${e.date}${e.payee ? ` · ${e.payee}` : ""} · ${e.attachmentIds.length} receipt${e.attachmentIds.length === 1 ? "" : "s"}`, e.amount));
@@ -676,7 +676,9 @@ export class MockApi {
   private fmt(n: number) { return "₦" + Math.round(n).toLocaleString("en-NG"); }
   private offBudgetNote(note?: string) { const v = (note ?? "").trim(); if (!v) throw new ApiError("Say why this stock is not a cost to the project", "invalid"); return v.slice(0, 300); }
   private movementTitle(m: StockMovement, sep: string) {
-    return m.movementType === "revaluation" ? `${MOVEMENT_LABEL.revaluation}${sep}${this.itemName(m.itemId)} → ${this.fmt(m.unitCost)}` : `${MOVEMENT_LABEL[m.movementType]}${sep}${this.itemName(m.itemId)} × ${m.qty}`;
+    if (m.movementType === "revaluation") return `${MOVEMENT_LABEL.revaluation}${sep}${this.itemName(m.itemId)} → ${this.fmt(m.unitCost)}`;
+    if (m.movementType === "adjustment") return `${MOVEMENT_LABEL.adjustment}${sep}${this.itemName(m.itemId)} ${m.locationToId ? "+" : "−"}${m.qty}`;
+    return `${MOVEMENT_LABEL[m.movementType]}${sep}${this.itemName(m.itemId)} × ${m.qty}`;
   }
 
   listPOs(projectId?: string) { return this.purchaseOrders.filter((p) => !projectId || p.projectId === projectId).sort((a, b) => b.raisedAt.localeCompare(a.raisedAt)); }
@@ -1183,7 +1185,7 @@ export class MockApi {
   stockValue() { const bs = this.balances(); const byCat: Record<string, number> = {}; bs.forEach((b) => { const c = this.item(b.itemId).category; byCat[c] = (byCat[c] ?? 0) + b.value; }); return { total: round(bs.reduce((s, b) => s + b.value, 0)), byCategory: byCat }; }
   /** available = checked on-hand minus quantities reserved by pending issues / write-offs */
   available(itemId: string, locationId = this.mainLocationId() ?? "") {
-    const pend = this.movements.filter((m) => m.itemId === itemId && m.reviewStatus === "pending" && !m.voidedAt && ["issue", "write_off", "transfer"].includes(m.movementType) && m.locationFromId === locationId).reduce((s, m) => s + m.qty, 0);
+    const pend = this.movements.filter((m) => m.itemId === itemId && m.reviewStatus === "pending" && !m.voidedAt && ["issue", "write_off", "transfer", "adjustment"].includes(m.movementType) && m.locationFromId === locationId).reduce((s, m) => s + m.qty, 0);
     return this.balanceOf(itemId, locationId).qtyOnHand - pend;
   }
   inStockSerials(itemId: string, locationId = this.mainLocationId() ?? "") {
@@ -1272,6 +1274,47 @@ export class MockApi {
     this.movements.push(m);
     this.log(undefined, actorId, "stock_movement", `Price update requested — ${it.name}: ${this.fmt(old)} → ${this.fmt(price)} per ${it.unit} (pending check)`, why, { model: "StockMovement", id: m.id });
     this.emit(); return m;
+  }
+  /** Set what is on the shelf (Akanimo, 2026-11-27: Mr. Bidemi's counts go straight onto the item). The quantity at the
+   *  location becomes `qty` through an adjustment for the difference, checked like any other movement. */
+  adjustStock(actorId: string, itemId: string, input: { qty: number; reason: string; locationId?: string }): StockMovement {
+    this.require(actorId, "inventory.write");
+    const it = this.item(itemId); const loc = input.locationId ?? this.mainLocationId() ?? "";
+    if (it.isSerialised) throw new ApiError(`${it.name} is tracked by serial number — take units in or write them off one by one`, "invalid");
+    const target = Number(input.qty);
+    if (input.qty === undefined || input.qty === null || !Number.isFinite(target) || target < 0) throw new ApiError("On hand must be zero or more", "invalid");
+    const why = (input.reason ?? "").trim(); if (!why) throw new ApiError("Say where the figure comes from — a count, the store sheet", "invalid");
+    if (this.movements.some((m) => m.itemId === it.id && m.movementType === "adjustment" && m.reviewStatus === "pending" && !m.voidedAt)) throw new ApiError(`A correction for ${it.name} is already waiting for a check`, "conflict");
+    const now = this.balanceOf(it.id, loc).qtyOnHand; const diff = round(target - now);
+    if (diff === 0) throw new ApiError(`${it.name} already shows ${now} ${it.unit}`, "invalid");
+    const m = this.pushAdjustment(actorId, it, loc, diff, `${now} → ${round(target)} ${it.unit}`, why);
+    this.emit(); return m;
+  }
+  /** Take an item off the stock lists (Akanimo, 2026-11-27: only inverters, batteries, controllers, CTs and meters are
+   *  counted). Stock still showing is written to zero by adjustments that are checked like any other; the item hides at
+   *  once, its history stays, and it can be brought back. */
+  retireItem(actorId: string, itemId: string, input: { reason?: string } = {}): InventoryItem {
+    this.require(actorId, "inventory.write");
+    const it = this.item(itemId);
+    if (it.isActive === false) throw new ApiError(`${it.name} is already hidden`, "conflict");
+    if (this.movements.some((m) => m.itemId === it.id && m.reviewStatus === "pending" && !m.voidedAt)) throw new ApiError(`${it.name} has stock movements waiting for a check — check or remove those first`, "conflict");
+    const held = this.balances().filter((b) => b.itemId === it.id && b.qtyOnHand !== 0);
+    const why = (input.reason ?? "").trim();
+    if (held.length && it.isSerialised) throw new ApiError(`${it.name} is tracked by serial number — write the units off first`, "invalid");
+    if (held.length && !why) throw new ApiError(`${it.name} still shows stock — say why it can be written to zero`, "invalid");
+    for (const b of held) this.pushAdjustment(actorId, it, b.locationId, round(-b.qtyOnHand), `${b.qtyOnHand} → 0 ${it.unit} (item hidden)`, why);
+    it.isActive = false;
+    this.log(undefined, actorId, "stock_movement", `Item hidden — ${it.name}${held.length ? " · stock written to zero, pending check" : ""}`, why || undefined);
+    this.emit(); return it;
+  }
+  private pushAdjustment(actorId: string, it: InventoryItem, loc: string, diff: number, label: string, why: string): StockMovement {
+    const wac = this.wacOf(it.id); const at = this.now(); const q = Math.abs(diff);
+    const m: StockMovement = { id: this.id("mv"), itemId: it.id, movementType: "adjustment", qty: q, ...(diff > 0 ? { locationToId: loc } : { locationFromId: loc }), unitCost: wac, totalCost: round(q * wac),
+      sourceRef: { model: "Correction", id: this.id("cr"), label: `On hand ${label}` }, reason: why, createdBy: actorId, createdAt: at,
+      reviewStatus: "pending", submittedBy: actorId, submittedAt: at, reviewVersion: 1 };
+    this.movements.push(m);
+    this.log(undefined, actorId, "stock_movement", `On hand correction requested — ${it.name}: ${label} at ${this.locationName(loc)} (pending check)`, why, { model: "StockMovement", id: m.id });
+    return m;
   }
   // ---- period summaries: one Claude paragraph per project and window, reused for 48 h ----
   /** The paragraph already asked for in the last 48 h for this project and window, unless it failed. */

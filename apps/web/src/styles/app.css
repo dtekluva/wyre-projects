@@ -819,3 +819,5 @@ button.frow { text-align: left; font: inherit; cursor: pointer; }
 .check-line input { width: 16px; height: 16px; accent-color: var(--ns-color-accent, #2a78d6); }
 .nowrap { white-space: nowrap; }
 .row--retired td { color: var(--ns-color-text-tertiary); }
+.cell--edit { cursor: pointer; text-decoration: underline dotted var(--ns-color-text-tertiary); text-underline-offset: 3px; }
+.cell--edit:hover { background: var(--ns-color-surface-selected, rgba(0,0,0,.04)); }

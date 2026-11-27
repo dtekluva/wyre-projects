@@ -104,5 +104,37 @@ ok(!sc.lines.some((l) => l.itemId === empty.id), "a retired item is left out of 
 api.updateItem(sk, empty.id, { isActive: true });
 ok(empty.isActive === true, "and can be brought back");
 
+// ---- set on hand directly, and hide what is not stocked (Akanimo, 2026-11-27) ----
+const loc = api.mainLocationId();
+const ah = api.addItem(sk, { sku: "BAT-16", name: "Deye battery 16 kWh (test)", category: "battery" });
+throws(() => api.adjustStock(techs[0], ah.id, { qty: 86, reason: "count" }), "forbidden", "a field tech cannot set on hand");
+throws(() => api.adjustStock(sk, ah.id, { qty: 86, reason: " " }), "invalid", "a source is required");
+throws(() => api.adjustStock(sk, ah.id, { qty: -1, reason: "count" }), "invalid", "no negative on hand");
+throws(() => api.adjustStock(sk, ah.id, { qty: 0, reason: "count" }), "invalid", "no change refused");
+const up = api.adjustStock(sk, ah.id, { qty: 86, reason: "Store count by Mr. Bidemi" });
+ok(up.movementType === "adjustment" && up.qty === 86 && up.locationToId === loc && up.reviewStatus === "pending", "a pending +86 adjustment");
+ok(api.balanceOf(ah.id, loc).qtyOnHand === 0, "nothing moves until it is checked");
+throws(() => api.adjustStock(sk, ah.id, { qty: 80, reason: "recount" }), "conflict", "one pending correction per item");
+ok(api.reviewQueue(fin).some((i) => i.id === up.id && i.title === "Adjustment · Deye battery 16 kWh (test) +86"), "it is in the review queue");
+api.check("stock_movement", up.id, fin, "checked");
+ok(api.balanceOf(ah.id, loc).qtyOnHand === 86, "checked: 86 on hand");
+const pr = api.revalueItem(sk, ah.id, { unitCost: 2500000 }); api.check("stock_movement", pr.id, fin, "checked");
+ok(api.balanceOf(ah.id, loc).value === 86 * 2500000, "with a price, the value follows");
+const down = api.adjustStock(sk, ah.id, { qty: 80, reason: "recount" });
+ok(down.locationFromId === loc && down.qty === 6 && api.available(ah.id) === 80, "a write-down reserves the stock at once");
+api.check("stock_movement", down.id, fin, "checked");
+ok(api.balanceOf(ah.id, loc).qtyOnHand === 80, "checked: 80");
+throws(() => api.retireItem(techs[0], ah.id, { reason: "x" }), "forbidden", "a field tech cannot hide items");
+throws(() => api.retireItem(sk, ah.id), "invalid", "hiding an item with stock needs a reason");
+api.retireItem(sk, ah.id, { reason: "Not part of the store count" });
+const wd = api.movements.find((m) => m.itemId === ah.id && m.movementType === "adjustment" && m.reviewStatus === "pending");
+ok(ah.isActive === false && wd && wd.qty === 80 && wd.locationFromId === loc, "hidden at once, a write-down to zero waits for a check");
+throws(() => api.retireItem(sk, ah.id, { reason: "x" }), "conflict", "already hidden");
+api.check("stock_movement", wd.id, fin, "checked");
+ok(api.balances().filter((b) => b.itemId === ah.id).every((b) => b.qtyOnHand === 0), "checked: nothing on hand");
+api.updateItem(sk, ah.id, { isActive: true }); ok(ah.isActive === true, "brought back");
+const z = api.addItem(sk, { sku: "Z-1", name: "Never stocked (test)", category: "other" });
+api.retireItem(sk, z.id); ok(z.isActive === false && !api.movements.some((m) => m.itemId === z.id), "an empty item hides without a write-down");
+
 if (fails) { console.log(`\n${fails} failing`); process.exit(1); }
 console.log("\nledger: all passed");

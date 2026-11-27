@@ -916,6 +916,39 @@ class VisitPhotoTest(TestCase):
         self.assertFalse(any(l["itemId"] == dup.id for l in stock.start_count(u["u_sk"], van.id).lines))
         self.assertTrue(stock.find_or_create_item("hv 16KW batteries (ledger test)").is_active, "stock arriving under the name brings it back")
 
+    def test_set_on_hand_and_hide_items(self):
+        """Akanimo, 2026-11-27: put Mr. Bidemi's counts straight onto the item, and hide what the store does not keep.
+        Both go through checked adjustments. Mirrors the end of packages/api/test/ledger.test.mjs."""
+        u = self.u; wh = stock.b.default_warehouse()
+        it = stock.find_or_create_item("Deye battery 16 kWh (hide test)")
+        self.err("forbidden", stock.adjust_stock, u["u_ft1"], it.id, {"qty": 86, "reason": "count"})
+        self.err("invalid", stock.adjust_stock, u["u_sk"], it.id, {"qty": 86, "reason": " "})
+        self.err("invalid", stock.adjust_stock, u["u_sk"], it.id, {"qty": -1, "reason": "count"})
+        self.err("invalid", stock.adjust_stock, u["u_sk"], it.id, {"reason": "count"})
+        self.err("invalid", stock.adjust_stock, u["u_sk"], it.id, {"qty": 0, "reason": "count"})
+        up = stock.adjust_stock(u["u_sk"], it.id, {"qty": 86, "reason": "Store count by Mr. Bidemi"})
+        self.assertEqual((up.movement_type, dec(up.qty), up.location_to_id, up.review_status), ("adjustment", 86, wh.id, "pending"))
+        self.assertEqual(stock.balance_of(it.id)["qtyOnHand"], 0)
+        self.err("conflict", stock.adjust_stock, u["u_sk"], it.id, {"qty": 80, "reason": "recount"})
+        self.assertTrue(any(i["id"] == up.id and i["title"] == f"Adjustment · {it.name} +86" for i in review.review_queue(u["u_fin"])))
+        review.check(u["u_fin"], "stock_movement", up.id, "checked")
+        self.assertEqual(stock.balance_of(it.id)["qtyOnHand"], 86)
+        down = stock.adjust_stock(u["u_sk"], it.id, {"qty": 80, "reason": "recount"})
+        self.assertEqual((dec(down.qty), down.location_from_id), (6, wh.id)); self.assertEqual(stock.available(it.id), 80)
+        review.check(u["u_fin"], "stock_movement", down.id, "checked")
+        self.err("forbidden", stock.retire_item, u["u_ft1"], it.id, {"reason": "x"})
+        self.err("invalid", stock.retire_item, u["u_sk"], it.id, {})
+        stock.retire_item(u["u_sk"], it.id, {"reason": "Not part of the store count"})
+        it.refresh_from_db(); self.assertFalse(it.is_active)
+        wd = StockMovement.objects.get(item=it, movement_type="adjustment", review_status="pending")
+        self.assertEqual((dec(wd.qty), wd.location_from_id), (80, wh.id))
+        self.err("conflict", stock.retire_item, u["u_sk"], it.id, {"reason": "x"})
+        review.check(u["u_fin"], "stock_movement", wd.id, "checked")
+        self.assertEqual(stock.balance_of(it.id)["qtyOnHand"], 0)
+        z = stock.find_or_create_item("Never stocked (hide test)")
+        stock.retire_item(u["u_sk"], z.id, {}); z.refresh_from_db()
+        self.assertFalse(z.is_active); self.assertFalse(StockMovement.objects.filter(item=z).exists())
+
     def test_adding_to_a_checked_visit_reopens_the_review(self):
         u = self.u
         v = field.log_visit(u["u_ft1"], "p1", {"visitType": "inspection", "startedAt": "2026-09-10T09:00:00Z", "endedAt": "2026-09-10T10:00:00Z",

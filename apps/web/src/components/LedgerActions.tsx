@@ -124,44 +124,84 @@ export function OffBudgetList({ projectId }: { projectId: string }) {
 }
 
 /**
- * Edit an inventory item: what it is called, its unit and reorder figures, its unit price, or retire it.
- * Name / unit / reorder are descriptions and save at once. A new price is a ledger row that is checked first.
+ * Edit an inventory item (Akanimo, 2026-11-27: "is there any way to alter On Hand, Unit Cost and Value?").
+ * On hand and unit price come first: each change is a stock movement checked like any other, and the value is simply
+ * the two multiplied. Name, unit and reorder figures are descriptions and save at once.
  */
 export function ItemDialog({ it, onClose }: { it: InventoryItem; onClose: () => void }) {
   const api = useApi(); const { user } = useAuth(); const safe = useSafe();
-  const wac = api.wacOf(it.id); const onHand = api.balances().filter((b) => b.itemId === it.id).reduce((s, b) => s + b.qtyOnHand, 0);
-  const pendingPrice = api.movements.find((m) => m.itemId === it.id && m.movementType === "revaluation" && m.reviewStatus === "pending" && !m.voidedAt);
+  const loc = api.mainLocationId() ?? "";
+  const wac = api.wacOf(it.id); const onHand = api.balanceOf(it.id, loc).qtyOnHand;
+  const pending = api.movements.filter((m) => m.itemId === it.id && (m.movementType === "adjustment" || m.movementType === "revaluation") && m.reviewStatus === "pending" && !m.voidedAt);
+  const mine = new Set(api.reviewQueue(user.id).map((i) => i.id));
   const canWrite = api.can(user.id, "inventory.write"); const canPrice = canWrite || api.can(user.id, "cost.check");
+  const [qty, setQty] = useState(String(onHand)); const [price, setPrice] = useState(String(wac)); const [src, setSrc] = useState("");
   const [name, setName] = useState(it.name); const [unit, setUnit] = useState(it.unit); const [rl, setRl] = useState(String(it.reorderLevel)); const [rq, setRq] = useState(String(it.reorderQty));
-  const [price, setPrice] = useState(""); const [why, setWhy] = useState("");
-  const retired = it.isActive === false;
-  const saveDetails = () => safe(() => api.updateItem(user.id, it.id, { name, unit, reorderLevel: Number(rl), reorderQty: Number(rq) }), "Item saved");
-  const changed = name.trim() !== it.name || (unit.trim() || "pcs") !== it.unit || Number(rl) !== it.reorderLevel || Number(rq) !== it.reorderQty;
-  return <Dialog title={it.name} sub={`${it.sku} · ${onHand} ${it.unit} on hand · ${naira(wac)} per ${it.unit}`} onClose={onClose}
-    foot={<>{canWrite && (retired
+  const [hiding, setHiding] = useState(false);
+  const qtyChanged = canWrite && !it.isSerialised && qty !== "" && Number(qty) !== onHand && !pending.some((m) => m.movementType === "adjustment");
+  const priceChanged = canPrice && price !== "" && Number(price) !== wac && !pending.some((m) => m.movementType === "revaluation");
+  const saveStock = () => {
+    const ok = safe(() => {
+      if (qtyChanged) api.adjustStock(user.id, it.id, { qty: Number(qty), reason: src });
+      if (priceChanged) api.revalueItem(user.id, it.id, { unitCost: Number(price), reason: src });
+    }, "Sent for a check — the figures change once it is checked");
+    if (ok) setSrc("");
+  };
+  const detailsChanged = name.trim() !== it.name || (unit.trim() || "pcs") !== it.unit || Number(rl) !== it.reorderLevel || Number(rq) !== it.reorderQty;
+  const pendingLabel = (m: StockMovement) => m.movementType === "revaluation" ? `Price ${m.sourceRef?.label ?? naira(m.unitCost)}` : (m.sourceRef?.label ?? `${m.locationToId ? "+" : "−"}${m.qty}`);
+  if (hiding) return <HideDialog it={it} onClose={() => setHiding(false)} onDone={onClose} />;
+  return <Dialog title={it.name} sub={`${api.locationName(loc)} · ${onHand} ${it.unit} on hand · ${naira(wac)} each · ${naira(onHand * wac)}`} onClose={onClose}
+    foot={<>{canWrite && (it.isActive === false
       ? <button className="ns-btn ns-btn--secondary ns-btn--sm" onClick={() => { if (safe(() => api.updateItem(user.id, it.id, { isActive: true }), `${it.name} is back in the lists`)) onClose(); }}>Bring back</button>
-      : <button className="ns-btn ns-btn--sm remove-btn" disabled={onHand !== 0} title={onHand !== 0 ? "Only an item at zero stock can be retired" : "Hide it from the stock lists and new counts — its history stays"}
-          onClick={() => { if (safe(() => api.updateItem(user.id, it.id, { isActive: false }), `${it.name} retired`)) onClose(); }}>Retire item</button>)}
+      : <button className="ns-btn ns-btn--sm remove-btn" onClick={() => setHiding(true)}><HideIcon /> Hide item</button>)}
       <button className="ns-btn ns-btn--ghost ns-btn--sm right" onClick={onClose}>Close</button></>}>
-    {canWrite && <>
+    {(canWrite || canPrice) && <div className="stack" style={{ gap: 8 }}>
+      <div className="ns-overline">On hand and unit price</div>
+      <div className="row" style={{ gap: 8, alignItems: "flex-end" }}>
+        <label className="ns-field grow"><span className="ns-field__label">On hand ({it.unit})</span>
+          <input className="ns-input" type="number" min={0} step="any" value={qty} disabled={!canWrite || it.isSerialised} title={it.isSerialised ? "Serial-tracked: take units in or write them off one by one" : undefined} onChange={(e) => setQty(e.target.value)} /></label>
+        <label className="ns-field grow"><span className="ns-field__label">Unit price ₦</span>
+          <input className="ns-input" type="number" min={0} step="0.01" value={price} disabled={!canPrice} onChange={(e) => setPrice(e.target.value)} /></label>
+        <div className="ns-field grow"><span className="ns-field__label">Value</span><div className="ns-mono" style={{ padding: "8px 0" }}>{naira((Number(qty) || 0) * (Number(price) || 0))}</div></div>
+      </div>
+      <label className="ns-field"><span className="ns-field__label">Where do the figures come from? {qtyChanged ? <span className="muted">· required</span> : <span className="muted">· optional for a price</span>}</span>
+        <input className="ns-input" value={src} onChange={(e) => setSrc(e.target.value)} placeholder="Store count by Mr. Bidemi, 27 Nov · supplier invoice" /></label>
+      <div className="row" style={{ gap: 8 }}><button className="ns-btn ns-btn--primary ns-btn--sm" disabled={!(qtyChanged || priceChanged) || (qtyChanged && !src.trim())} onClick={saveStock}>Save → check</button>
+        <span className="sm muted">Checked like any stock movement. Stock already issued keeps its cost.</span></div>
+      {pending.map((m) => <div key={m.id} className="row sm" style={{ gap: 8 }}><Badge variant="warning">waiting for a check</Badge><span>{pendingLabel(m)}</span>
+        {mine.has(m.id) && <button className="ns-btn ns-btn--primary ns-btn--xs" onClick={() => safe(() => api.check("stock_movement", m.id, user.id, "checked"), "Checked — figures updated")}>✓ Check</button>}</div>)}
+    </div>}
+    {canWrite && <div className="stack" style={{ gap: 8, borderTop: "1px solid var(--ns-color-border)", paddingTop: 10 }}>
+      <div className="ns-overline">Details</div>
       <label className="ns-field"><span className="ns-field__label">Name</span><input className="ns-input" value={name} onChange={(e) => setName(e.target.value)} /></label>
       <div className="row" style={{ gap: 8 }}>
         <label className="ns-field grow"><span className="ns-field__label">Unit</span><input className="ns-input" value={unit} onChange={(e) => setUnit(e.target.value)} /></label>
         <label className="ns-field grow"><span className="ns-field__label">Reorder at</span><input className="ns-input" type="number" min={0} value={rl} onChange={(e) => setRl(e.target.value)} /></label>
         <label className="ns-field grow"><span className="ns-field__label">Reorder qty</span><input className="ns-input" type="number" min={0} value={rq} onChange={(e) => setRq(e.target.value)} /></label>
       </div>
-      <div><button className="ns-btn ns-btn--secondary ns-btn--sm" disabled={!changed || !name.trim()} onClick={saveDetails}>Save details</button></div>
-    </>}
-    {canPrice && <div className="stack" style={{ gap: 8, borderTop: "1px solid var(--ns-color-border)", paddingTop: 10 }}>
-      <div className="ns-overline">Unit price</div>
-      {pendingPrice ? <div className="sm"><Badge variant="warning">waiting for a check</Badge> {naira(wac)} → <b>{naira(pendingPrice.unitCost)}</b> per {it.unit}, asked by {api.userName(pendingPrice.createdBy)}</div> : <>
-        <div className="sm muted">Now {naira(wac)} per {it.unit}. A new price is checked like any stock movement; once checked, the stock on hand is valued at it and the next issue goes out at it. Stock already issued keeps its cost.</div>
-        <div className="row" style={{ gap: 8 }}>
-          <label className="ns-field grow"><span className="ns-field__label">New price ₦ per {it.unit}</span><input className="ns-input" type="number" min={0} step="0.01" value={price} onChange={(e) => setPrice(e.target.value)} /></label>
-          <label className="ns-field grow"><span className="ns-field__label">Source <span className="muted">· optional</span></span><input className="ns-input" value={why} onChange={(e) => setWhy(e.target.value)} placeholder="Supplier invoice, quote" /></label>
-        </div>
-        <div><button className="ns-btn ns-btn--primary ns-btn--sm" disabled={price === "" || Number(price) < 0} onClick={() => { if (safe(() => api.revalueItem(user.id, it.id, { unitCost: Number(price), reason: why }), "Price update sent for a check")) { setPrice(""); setWhy(""); } }}>Update price → check</button></div>
-      </>}
+      <div><button className="ns-btn ns-btn--secondary ns-btn--sm" disabled={!detailsChanged || !name.trim()} onClick={() => safe(() => api.updateItem(user.id, it.id, { name, unit, reorderLevel: Number(rl), reorderQty: Number(rq) }), "Item saved")}>Save details</button></div>
     </div>}
+  </Dialog>;
+}
+
+export const HideIcon = () => <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden><path d="M17.9 17.9A10 10 0 0 1 12 20c-7 0-10-8-10-8a18 18 0 0 1 5.1-5.9M9.9 4.2A9 9 0 0 1 12 4c7 0 10 8 10 8a18 18 0 0 1-2.2 3.2M14.1 14.1a3 3 0 1 1-4.2-4.2M2 2l20 20" /></svg>;
+
+/** Hide an item from the stock lists. Stock still showing is written to zero (checked); its history stays; it can be brought back. */
+export function HideDialog({ it, onClose, onDone }: { it: InventoryItem; onClose: () => void; onDone?: () => void }) {
+  const api = useApi(); const { user } = useAuth(); const safe = useSafe();
+  const held = api.balances().filter((b) => b.itemId === it.id).reduce((s, b) => s + b.qtyOnHand, 0);
+  const value = api.balances().filter((b) => b.itemId === it.id).reduce((s, b) => s + b.value, 0);
+  const [why, setWhy] = useState("");
+  const done = () => { onClose(); onDone?.(); };
+  return <Dialog title={`Hide ${it.name}?`} sub={held ? `${held} ${it.unit} still on hand · ${naira(value)}` : "nothing on hand"} onClose={onClose}
+    foot={<><button className="ns-btn ns-btn--ghost ns-btn--sm" onClick={onClose}>Cancel</button>
+      <button className="ns-btn ns-btn--danger ns-btn--sm right" disabled={held !== 0 && !why.trim()} onClick={() => { if (safe(() => api.retireItem(user.id, it.id, { reason: why }), held ? `${it.name} hidden — the write-down waits for a check` : `${it.name} hidden`)) done(); }}>
+        <HideIcon /> {held ? "Write to zero and hide" : "Hide"}</button></>}>
+    <div className="sm">It leaves the stock lists, pickers and new counts. Nothing is deleted: its history stays, and "Show hidden" on Inventory brings it back.</div>
+    {held !== 0 && <>
+      <Note tone="warn">{held} {it.unit} still show as on hand. Hiding it writes that down to zero — a correction that is checked like any stock movement.</Note>
+      <label className="ns-field"><span className="ns-field__label">Why can it go to zero? <span className="muted">· required</span></span>
+        <textarea className="ns-input" rows={2} autoFocus value={why} onChange={(e) => setWhy(e.target.value)} placeholder="Not part of the store count · duplicate of another item · consumed long ago" /></label>
+    </>}
   </Dialog>;
 }

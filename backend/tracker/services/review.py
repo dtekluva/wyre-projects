@@ -58,7 +58,7 @@ def _collect(user: Optional[User]) -> list[dict]:
     # PO, which arrives already checked — so a PENDING receipt could not exist and the queue never
     # looked for one. receive_stock (taking stock in without a PO) creates exactly that, and without
     # this line those movements are invisible to every checker, not just to the person who made them.
-    for m in StockMovement.objects.filter(review_status="pending", movement_type__in=["receipt", "issue", "return", "transfer", "revaluation"]).select_related("item"):
+    for m in StockMovement.objects.filter(review_status="pending", movement_type__in=["receipt", "issue", "return", "transfer", "revaluation", "adjustment"]).select_related("item"):
         if (m.source_ref or {}).get("model") == "SiteVisit":
             continue
         sub = " · ".join(x for x in [(m.source_ref or {}).get("label", ""), "not charged to the project" if m.off_budget else ""] if x)
@@ -90,6 +90,8 @@ def _collect(user: Optional[User]) -> list[dict]:
 def movement_title(m: StockMovement, sep: str) -> str:
     if m.movement_type == "revaluation":
         return f"{MOVEMENT_LABEL['revaluation']}{sep}{m.item.name} → {b.fmt(m.unit_cost)}"
+    if m.movement_type == "adjustment":
+        return f"{MOVEMENT_LABEL['adjustment']}{sep}{m.item.name} {'+' if m.location_to_id else '−'}{b.dec(m.qty).normalize():f}"
     return f"{MOVEMENT_LABEL[m.movement_type]}{sep}{m.item.name} × {b.dec(m.qty).normalize():f}"
 
 

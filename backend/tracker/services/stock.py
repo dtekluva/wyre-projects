@@ -90,7 +90,7 @@ def stock_value() -> dict:
 def available(item_id: str, location_id: Optional[str] = None) -> Decimal:
     """available = checked on-hand minus quantities reserved by pending issues / write-offs / transfers."""
     location_id = location_id or b.default_warehouse().id
-    pend = sum((b.dec(m.qty) for m in StockMovement.objects.filter(item_id=item_id, review_status="pending", voided_at__isnull=True, movement_type__in=["issue", "write_off", "transfer"], location_from_id=location_id)), Decimal("0"))
+    pend = sum((b.dec(m.qty) for m in StockMovement.objects.filter(item_id=item_id, review_status="pending", voided_at__isnull=True, movement_type__in=["issue", "write_off", "transfer", "adjustment"], location_from_id=location_id)), Decimal("0"))
     return b.dec(balance_of(item_id, location_id)["qtyOnHand"]) - pend
 
 
@@ -231,6 +231,68 @@ def revalue_item(actor: User, item_id: Optional[str], input: dict) -> StockMovem
                           source_ref={"model": "PriceUpdate", "id": f"pu_{at.strftime('%Y%m%d%H%M%S%f')}", "label": f"{b.fmt(old)} → {b.fmt(price)} per {it.unit}"}, reason=why)
     b.log(None, actor, "stock_movement", f"Price update requested — {it.name}: {b.fmt(old)} → {b.fmt(price)} per {it.unit} (pending check)", why, {"model": "StockMovement", "id": m.id})
     return m
+
+
+def _q(v) -> str:
+    return f"{b.dec(v).normalize():f}"
+
+
+def _push_adjustment(actor: User, it: InventoryItem, loc: StockLocation, diff: Decimal, label: str, why: str, input: Optional[dict] = None) -> StockMovement:
+    wac = wac_of(it.id); at = b.now(); q = abs(diff)
+    where = {"location_to": loc} if diff > 0 else {"location_from": loc}
+    m = _pending_movement(actor, at, input, item=it, movement_type="adjustment", qty=q, unit_cost=wac, total_cost=b.round2(q * wac),
+                          source_ref={"model": "Correction", "id": f"cr_{at.strftime('%Y%m%d%H%M%S%f')}", "label": f"On hand {label}"}, reason=why, **where)
+    b.log(None, actor, "stock_movement", f"On hand correction requested — {it.name}: {label} at {loc.name} (pending check)", why, {"model": "StockMovement", "id": m.id})
+    return m
+
+
+@transaction.atomic
+def adjust_stock(actor: User, item_id: Optional[str], input: dict) -> StockMovement:
+    """Set what is on the shelf (Akanimo, 2026-11-27). The quantity at the location becomes `qty` through an adjustment
+    for the difference, checked like any other movement. Mirrors MockApi.adjustStock."""
+    b.require(actor, "inventory.write")
+    it = b.item(item_id); loc = b.location(input.get("locationId"))
+    if it.is_serialised:
+        raise ApiError(f"{it.name} is tracked by serial number — take units in or write them off one by one", "invalid")
+    if input.get("qty") in (None, ""):
+        raise ApiError("On hand must be zero or more", "invalid")
+    target = b.dec(input.get("qty"))
+    if target < 0:
+        raise ApiError("On hand must be zero or more", "invalid")
+    why = b.clean(input.get("reason"))
+    if not why:
+        raise ApiError("Say where the figure comes from — a count, the store sheet", "invalid")
+    if StockMovement.objects.filter(item=it, movement_type="adjustment", review_status="pending", voided_at__isnull=True).exists():
+        raise ApiError(f"A correction for {it.name} is already waiting for a check", "conflict")
+    now = b.dec(balance_of(it.id, loc.id)["qtyOnHand"]); diff = b.round2(target - now)
+    if diff == 0:
+        raise ApiError(f"{it.name} already shows {_q(now)} {it.unit}", "invalid")
+    return _push_adjustment(actor, it, loc, diff, f"{_q(now)} → {_q(b.round2(target))} {it.unit}", why[:300], input)
+
+
+@transaction.atomic
+def retire_item(actor: User, item_id: Optional[str], input: Optional[dict] = None) -> InventoryItem:
+    """Take an item off the stock lists (Akanimo, 2026-11-27: only inverters, batteries, controllers, CTs and meters are
+    counted). Stock still showing is written to zero by checked adjustments; the item hides at once, its history stays,
+    and it can be brought back. Mirrors MockApi.retireItem."""
+    b.require(actor, "inventory.write")
+    it = b.item(item_id); input = input or {}
+    if not it.is_active:
+        raise ApiError(f"{it.name} is already hidden", "conflict")
+    if StockMovement.objects.filter(item=it, review_status="pending", voided_at__isnull=True).exists():
+        raise ApiError(f"{it.name} has stock movements waiting for a check — check or remove those first", "conflict")
+    held = [x for x in balances() if x["itemId"] == it.id and b.dec(x["qtyOnHand"]) != 0]
+    why = b.clean(input.get("reason"))
+    if held and it.is_serialised:
+        raise ApiError(f"{it.name} is tracked by serial number — write the units off first", "invalid")
+    if held and not why:
+        raise ApiError(f"{it.name} still shows stock — say why it can be written to zero", "invalid")
+    for x in held:
+        qty = b.dec(x["qtyOnHand"])
+        _push_adjustment(actor, it, StockLocation.objects.get(pk=x["locationId"]), b.round2(-qty), f"{_q(qty)} → 0 {it.unit} (item hidden)", why[:300])
+    it.is_active = False; it.save(update_fields=["is_active"])
+    b.log(None, actor, "stock_movement", f"Item hidden — {it.name}{' · stock written to zero, pending check' if held else ''}", why or None, None)
+    return it
 
 
 def post_movement_effects(m: StockMovement, actor: User) -> None:

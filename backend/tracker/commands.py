@@ -68,6 +68,8 @@ COMMANDS: dict[str, Handler] = {
     "editExpense": lambda a, d, f: S.expense(money.edit_expense(a, d.get("expenseId"), _in(d))),
     "setOffBudget": lambda a, d, f: S.movement(stock.set_off_budget(a, d.get("movementId"), d.get("off"), d.get("note"))),
     "revalueItem": lambda a, d, f: S.movement(stock.revalue_item(a, d.get("itemId"), _in(d))),
+    "adjustStock": lambda a, d, f: S.movement(stock.adjust_stock(a, d.get("itemId"), _in(d))),
+    "retireItem": lambda a, d, f: S.item(stock.retire_item(a, d.get("itemId"), _in(d))),
     "requestNarratives": lambda a, d, f: [S.narrative(n) for n in narratives.request_narratives(a, _in(d))],
     "receiveStock": lambda a, d, f: [S.movement(m) for m in stock.receive_stock(a, _in(d))],
     "addLocation": lambda a, d, f: S.location(stock.add_location(a, _in(d))),
